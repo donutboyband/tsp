@@ -156,7 +156,8 @@ What the ports had to change, and why:
     P. The IR is also exposed as `Lowered::program`, for other backends.
   - `native/`: the experimental native engine. `code.rs` resolves the IR to indexed code,
     `value.rs` holds copy-on-write values with P's ordering and printing, `compile.rs`
-    turns each body into closures once per check, `run.rs` runs one
+    turns each body into closures once per check, `memo.rs` caches calls to pure
+    functions within a schedule, `run.rs` runs one
     schedule (a machine runs a handler at once; its sends, announces and creates are seen
     one per step, in order), and `mod.rs` runs schedules across workers and replays the
     first bug for its trace.

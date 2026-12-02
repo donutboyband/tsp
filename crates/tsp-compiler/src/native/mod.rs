@@ -10,6 +10,7 @@
 
 pub mod code;
 pub mod compile;
+pub mod memo;
 pub mod run;
 pub mod value;
 

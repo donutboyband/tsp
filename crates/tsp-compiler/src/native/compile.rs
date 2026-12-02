@@ -457,7 +457,11 @@ fn slow(e: &E, sp: Sp) -> Ex {
             let args = opnds(args, sp);
             ex(move |rt, a, f| {
                 let code = rt.code;
-                call(rt, a, f, &code.funs[i].body, &args, Actor::Pure)
+                let fun = &code.funs[i];
+                if fun.memo {
+                    return call_memo(rt, a, f, i as u32, &fun.body, &args);
+                }
+                call(rt, a, f, &fun.body, &args, Actor::Pure)
             })
         }
         E::New(decl, init) => {
@@ -498,6 +502,34 @@ fn call(
             Ok(Value::Null)
         }
     }
+}
+
+/// [`call`] for a pure module function, through the schedule's cache.
+fn call_memo(
+    rt: &mut Runtime<'_>,
+    a: Actor,
+    f: &mut Frame,
+    fun: u32,
+    body: &Body,
+    args: &[Opnd],
+) -> R<Value> {
+    let mut frame = rt.frame(body);
+    for (i, x) in args.iter().enumerate() {
+        frame[i] = x.get(rt, a, f)?;
+    }
+    if let Some(v) = rt.memo.get(fun, &frame[..args.len()]) {
+        rt.release(frame);
+        return Ok(v);
+    }
+    // The body may change its parameters, so key on copies taken before it runs.
+    let key: Vec<Value> = frame[..args.len()].to_vec();
+    let v = match rt.run_body(Actor::Pure, body, &mut frame)? {
+        Flow::Return(v) => v,
+        _ => Value::Null,
+    };
+    rt.release(frame);
+    rt.memo.put(fun, &key, &v);
+    Ok(v)
 }
 
 fn is_cmp(op: BinOp) -> bool {

@@ -109,6 +109,8 @@ pub struct Fun {
     pub params: usize,
     pub ret: Ty,
     pub body: Body,
+    /// Calls are cached within a schedule ([`super::memo`]).
+    pub memo: bool,
 }
 
 #[derive(Debug)]
@@ -576,6 +578,7 @@ impl<'p> Resolver<'p> {
             params: f.params.len(),
             ret: f.ret.clone(),
             body: self.body(machine, &f.params, &f.body, f.span)?,
+            memo: false,
         })
     }
 
@@ -709,6 +712,7 @@ pub fn resolve(prog: &ir::Program) -> Result<Code, String> {
             })
             .collect::<R<_>>()?,
     };
+    super::memo::analyze(&mut code);
     super::compile::compile(&mut code);
     Ok(code)
 }

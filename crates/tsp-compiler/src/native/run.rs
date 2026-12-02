@@ -239,6 +239,8 @@ pub struct Runtime<'c> {
     frames: Vec<Vec<Value>>,
     /// Skews every random choice toward its low (`false`) or high (`true`) values.
     skew: Option<bool>,
+    /// Cached calls to pure module functions.
+    pub(super) memo: super::memo::Memo,
 }
 
 impl<'c> Runtime<'c> {
@@ -257,6 +259,7 @@ impl<'c> Runtime<'c> {
             can_run: Vec::new(),
             dirty: Vec::new(),
             skew: None,
+            memo: Default::default(),
         }
     }
 

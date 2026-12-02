@@ -1,7 +1,7 @@
 # Native engine against Snap Pea
 
 **Result:** with random schedules, the native engine (`tsp check --engine native`) costs
-**0.57× Snap Pea per schedule** (median over 8 tests; range 0.38–0.61×), after the
+**0.55× Snap Pea per schedule** (median over 8 tests; range 0.38–0.60×), after the
 optimizations below. It is faster on every test, by the most on the small tutorials. It finds the same
 bugs in about the same number of schedules. Neither engine finds the unreliable-Raft bug
 with random schedules in 20 × 20,000 tries; Snap Pea's default `auto` strategy does.
@@ -33,27 +33,27 @@ Random strategy, one worker, seeds 1–5, 2000 schedules per seed; medians over 
 
 | Test | Engine | ms | µs / schedule | steps / schedule | ns / step |
 |---|---|---|---|---|---|
-| tcSingleClientNoFailure | Snap Pea | 75 | 37.4 | 153 | 245 |
-|  | native | 30 | 14.9 | 132 | 113 |
-| tcMultipleClients | Snap Pea | 89 | 44.7 | 131 | 338 |
-|  | native | 44 | 21.9 | 116 | 189 |
-| tcCrazyUserUsingCoffeeMachine | Snap Pea | 16 | 7.9 | 35 | 225 |
-|  | native | 6 | 3.0 | 30 | 102 |
-| oneClientOneServerReliable | Snap Pea | 117 | 58.4 | 140 | 417 |
-|  | native | 65 | 32.3 | 151 | 214 |
-| threeClientsOneServerReliable | Snap Pea | 325 | 162.4 | 410 | 396 |
-|  | native | 197 | 98.5 | 473 | 208 |
-| oneClientThreeServersReliable | Snap Pea | 643 | 321.3 | 630 | 509 |
-|  | native | 374 | 187.1 | 613 | 305 |
-| twoClientsThreeServersReliable | Snap Pea | 1416 | 707.9 | 1454 | 486 |
-|  | native | 825 | 412.6 | 1375 | 298 |
-| oneClientFiveServersReliable | Snap Pea | 2157 | 1078.5 | 1679 | 642 |
-|  | native | 1312 | 655.9 | 1553 | 420 |
+| tcSingleClientNoFailure | Snap Pea | 74 | 37.1 | 153 | 243 |
+|  | native | 29 | 14.6 | 132 | 111 |
+| tcMultipleClients | Snap Pea | 87 | 43.4 | 131 | 333 |
+|  | native | 43 | 21.6 | 116 | 186 |
+| tcCrazyUserUsingCoffeeMachine | Snap Pea | 16 | 7.9 | 35 | 227 |
+|  | native | 6 | 3.0 | 30 | 103 |
+| oneClientOneServerReliable | Snap Pea | 118 | 59.0 | 140 | 421 |
+|  | native | 65 | 32.4 | 151 | 214 |
+| threeClientsOneServerReliable | Snap Pea | 323 | 161.7 | 410 | 394 |
+|  | native | 195 | 97.7 | 473 | 207 |
+| oneClientThreeServersReliable | Snap Pea | 639 | 319.4 | 630 | 506 |
+|  | native | 364 | 182.1 | 613 | 298 |
+| twoClientsThreeServersReliable | Snap Pea | 1417 | 708.3 | 1454 | 486 |
+|  | native | 801 | 400.6 | 1375 | 291 |
+| oneClientFiveServersReliable | Snap Pea | 2157 | 1078.3 | 1679 | 640 |
+|  | native | 1207 | 603.4 | 1553 | 389 |
 
-native / Snap Pea per schedule: median 0.57× (range 0.38–0.61×)
+native / Snap Pea per schedule: median 0.55× (range 0.38–0.60×)
 
 Before the optimizations below, the same run gave 0.98× (range 0.54–1.27×), with
-`oneClientFiveServersReliable` at 1,381 µs per schedule; it is now 656.
+`oneClientFiveServersReliable` at 1,381 µs per schedule; it is now 603.
 
 ### Optimizations
 
@@ -67,6 +67,7 @@ Measured on `oneClientFiveServersReliable` (µs per schedule, 3 seeds × 1,000):
 | Recompute only the machines a step can affect (the one that ran, an event's target, a new machine) instead of every machine | 1,026 |
 | Compile each body to closures once per check (`compile.rs`) instead of walking the tree, with closures specialized for stored-value reads, comparisons against constants, and plain assignments | 815 |
 | Read simple operands (literals, locals, vars, fields, `this`) inline instead of through a closure; compile conditions straight to `bool`; run integer arithmetic and comparisons on `i64` first; update `x = x ± k` in place; iterate a map's keys without copying them. Plus a release profile with fat LTO and one codegen unit | 656 |
+| Cache calls to pure module functions within a schedule, keyed by argument identity (`memo.rs`) | 603 |
 
 The last row was measured with the 5 × 2,000 run above; LTO alone was worth 4–9%. Fat
 LTO makes a release rebuild take about 28 s instead of 5 s. `tsp check --engine native`
@@ -101,17 +102,24 @@ native engine gets there sooner in wall time because its schedules are cheaper.
 
 ## Where the time goes
 
-A 4-second `sample` of `oneClientFiveServersReliable` (native):
+A 6-second `sample` of `oneClientFiveServersReliable` (native, after the closure
+compiler, LTO and inlined operands), one worker:
 
-- About half: the tree-walking interpreter itself (`eval` 33%, `stmt` 16%).
-- About a quarter: values, mostly dropping, comparing (`BTreeMap` keys, `==`), cloning and
-  allocating them.
-- About 9%: finding enabled machines, which rescans every machine's queue each step.
+- About 48%: spec monitors. Almost all of it is `SafetyLogMatching`, which on every
+  `eNotifyLog` compares each pair of stored logs (10 pairs with five servers). It stores
+  only the first log each server reports, so after every server has reported, it repeats
+  the same passing comparisons.
+- About 34%: machine handlers.
+- About 11%: the scheduling loop.
+- Spread through the above: dropping values (about 8%), comparing them (about 7%), and
+  copying a seq when copy-on-write fires (about 4%).
 
-These are ordinary interpreter costs. The obvious levers are evaluating places by reference
-instead of cloning `Rc`s, keeping the enabled set incrementally, and compiling expressions
-to closures or bytecode. None changes the conclusion above: a faster interpreter doesn't
-find the Raft bug; a better search does.
+The pure-function cache (`memo.rs`) skips repeated `checkLogMatching` calls: a module
+function with a loop that makes no random choice, prints nothing and creates nothing
+returns the same scalar for the same arguments, and an unchanged log is the same
+allocation. It cut that spec's time by about 29% and the whole test by about 8%, less
+than hoped: most of the spec's cost is its own nested loop over the map's keys and the
+lookups, not the comparison. Snap Pea does the same work for this spec.
 
 ## Search strategies
 
