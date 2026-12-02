@@ -1,7 +1,7 @@
 # Native engine against Snap Pea
 
 **Result:** with random schedules, the native engine (`tsp check --engine native`) costs
-**0.67× Snap Pea per schedule** (median over 8 tests; range 0.42–0.74×), after the
+**0.57× Snap Pea per schedule** (median over 8 tests; range 0.38–0.61×), after the
 optimizations below. It is faster on every test, by the most on the small tutorials. It finds the same
 bugs in about the same number of schedules. Neither engine finds the unreliable-Raft bug
 with random schedules in 20 × 20,000 tries; Snap Pea's default `auto` strategy does.
@@ -33,27 +33,27 @@ Random strategy, one worker, seeds 1–5, 2000 schedules per seed; medians over 
 
 | Test | Engine | ms | µs / schedule | steps / schedule | ns / step |
 |---|---|---|---|---|---|
-| tcSingleClientNoFailure | Snap Pea | 76 | 37.8 | 153 | 248 |
-|  | native | 34 | 17.1 | 132 | 130 |
-| tcMultipleClients | Snap Pea | 91 | 45.6 | 131 | 350 |
-|  | native | 50 | 25.2 | 116 | 217 |
-| tcCrazyUserUsingCoffeeMachine | Snap Pea | 16 | 8.0 | 35 | 229 |
-|  | native | 7 | 3.3 | 30 | 112 |
-| oneClientOneServerReliable | Snap Pea | 117 | 58.7 | 140 | 420 |
-|  | native | 76 | 38.2 | 151 | 254 |
-| threeClientsOneServerReliable | Snap Pea | 328 | 163.9 | 410 | 400 |
-|  | native | 229 | 114.6 | 473 | 242 |
-| oneClientThreeServersReliable | Snap Pea | 644 | 321.8 | 630 | 510 |
-|  | native | 455 | 227.3 | 613 | 369 |
-| twoClientsThreeServersReliable | Snap Pea | 1425 | 712.5 | 1454 | 488 |
-|  | native | 995 | 497.4 | 1375 | 362 |
-| oneClientFiveServersReliable | Snap Pea | 2166 | 1082.8 | 1679 | 640 |
-|  | native | 1611 | 805.3 | 1553 | 517 |
+| tcSingleClientNoFailure | Snap Pea | 75 | 37.4 | 153 | 245 |
+|  | native | 30 | 14.9 | 132 | 113 |
+| tcMultipleClients | Snap Pea | 89 | 44.7 | 131 | 338 |
+|  | native | 44 | 21.9 | 116 | 189 |
+| tcCrazyUserUsingCoffeeMachine | Snap Pea | 16 | 7.9 | 35 | 225 |
+|  | native | 6 | 3.0 | 30 | 102 |
+| oneClientOneServerReliable | Snap Pea | 117 | 58.4 | 140 | 417 |
+|  | native | 65 | 32.3 | 151 | 214 |
+| threeClientsOneServerReliable | Snap Pea | 325 | 162.4 | 410 | 396 |
+|  | native | 197 | 98.5 | 473 | 208 |
+| oneClientThreeServersReliable | Snap Pea | 643 | 321.3 | 630 | 509 |
+|  | native | 374 | 187.1 | 613 | 305 |
+| twoClientsThreeServersReliable | Snap Pea | 1416 | 707.9 | 1454 | 486 |
+|  | native | 825 | 412.6 | 1375 | 298 |
+| oneClientFiveServersReliable | Snap Pea | 2157 | 1078.5 | 1679 | 642 |
+|  | native | 1312 | 655.9 | 1553 | 420 |
 
-native / Snap Pea per schedule: median 0.67× (range 0.42–0.74×)
+native / Snap Pea per schedule: median 0.57× (range 0.38–0.61×)
 
 Before the optimizations below, the same run gave 0.98× (range 0.54–1.27×), with
-`oneClientFiveServersReliable` at 1,381 µs per schedule; it is now 805.
+`oneClientFiveServersReliable` at 1,381 µs per schedule; it is now 656.
 
 ### Optimizations
 
@@ -66,6 +66,12 @@ Measured on `oneClientFiveServersReliable` (µs per schedule, 3 seeds × 1,000):
 | Assign to a plain local or var without building a path | 1,063 |
 | Recompute only the machines a step can affect (the one that ran, an event's target, a new machine) instead of every machine | 1,026 |
 | Compile each body to closures once per check (`compile.rs`) instead of walking the tree, with closures specialized for stored-value reads, comparisons against constants, and plain assignments | 815 |
+| Read simple operands (literals, locals, vars, fields, `this`) inline instead of through a closure; compile conditions straight to `bool`; run integer arithmetic and comparisons on `i64` first; update `x = x ± k` in place; iterate a map's keys without copying them. Plus a release profile with fat LTO and one codegen unit | 656 |
+
+The last row was measured with the 5 × 2,000 run above; LTO alone was worth 4–9%. Fat
+LTO makes a release rebuild take about 28 s instead of 5 s. `tsp check --engine native`
+now uses every core by default: the five-server unreliable Raft bug (seed 1) takes 0.14 s
+on one worker and 0.03 s on ten.
 
 Closures gave about 1.25× over the tuned tree-walker, less than the 1.5–2× hoped for:
 Rust's `match` dispatch was already cheap, and the remaining time is spread over the
