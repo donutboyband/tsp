@@ -72,6 +72,7 @@ export const Values = machine(E)({
         ctx.assert(ctx.vars.level === "High", "ternary into an enum var");
         ctx.assert(ctx.vars.High === 5 && ctx.vars.level !== "Low", "a var named like an enum member");
         ctx.assert(`${ctx.vars.level}/${GREETING}` === "High/hi", "enums print as names in templates");
+        ctx.assert(`{x}` === "{x}" && `a{${1}}` === "a{1}", "braces in templates are text");
 
         // Tuples and spread.
         const moved: Point = { ...ctx.vars.p, x: 10 };

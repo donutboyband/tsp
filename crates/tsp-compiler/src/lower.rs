@@ -1,9 +1,10 @@
-//! TS model → P source text, with a map from every generated P line back to TS.
+//! TS model → [`ir::Program`] → P source text, with a map from every P line back to TS.
 //!
 //! Three passes: `collect` reads the module's declarations (types, events, machines,
-//! specs, tests, helpers); `lower_bodies` lowers every handler and helper to P lines;
-//! `emit` assembles the P program. The lowering is a whitelist: a construct it does not
-//! know is rejected with a located diagnostic (see `subset`).
+//! specs, tests, helpers); `lower_bodies` lowers every handler and helper to IR
+//! statements; `emit` assembles the program and prints it as P (see `p`). The lowering is
+//! a whitelist: a construct it does not know is rejected with a located diagnostic (see
+//! `subset`).
 
 use std::cell::RefCell;
 use std::collections::{BTreeMap, HashMap, HashSet};
@@ -14,6 +15,7 @@ use oxc_parser::Parser;
 use oxc_span::{GetSpan, SourceType};
 
 use crate::diag::{Diagnostic, LineIndex, TsSpan};
+use crate::ir::{self, Arm, BinOp, Body, Expr, Stmt, StmtKind, UnOp};
 use crate::subset;
 use crate::ty::{Ty, P_KEYWORDS};
 
@@ -30,6 +32,8 @@ pub type SiteKey = (String, String, String, String);
 #[derive(Debug, Clone)]
 pub struct Lowered {
     pub file: String,
+    /// The program, before printing.
+    pub program: ir::Program,
     pub index: LineIndex,
     pub p_source: String,
     /// For each P line (index 0 = line 1), the TS span it came from.
@@ -222,21 +226,6 @@ struct FuncDecl<'a> {
     f: &'a Function<'a>,
 }
 
-/// One line of generated P, with the TS span it came from.
-#[derive(Clone)]
-struct Line {
-    indent: usize,
-    text: String,
-    span: Option<TsSpan>,
-}
-
-/// A lowered handler or function body.
-struct Body {
-    param: Option<(String, Ty)>,
-    locals: Vec<(String, Ty)>,
-    lines: Vec<Line>,
-}
-
 struct Module<'a> {
     file: String,
     /// The TS source, for cheap syntactic questions about an expression's text.
@@ -265,7 +254,7 @@ struct Module<'a> {
     forced_sites: RefCell<HashSet<usize>>,
     /// Aliases used as a machine's state-name type; they don't become P enums by themselves.
     state_aliases: HashSet<String>,
-    consts: HashMap<String, (String, Ty)>,
+    consts: HashMap<String, (Expr, Ty)>,
     /// Fields passed to `ctx.new(M, {...})`, per machine: the first call's fields and span.
     init_fields: RefCell<HashMap<String, (Vec<String>, TsSpan)>>,
     /// Enums whose values are printed (templates, console.log): each gets a name function.
@@ -322,21 +311,6 @@ fn arg_expr<'b, 'a>(a: &'b Argument<'a>) -> Option<&'b Expression<'a>> {
 /// `name<...>(args)` → name
 fn callee_ident<'b>(c: &'b CallExpression) -> Option<&'b str> {
     ident_name(&c.callee)
-}
-
-fn p_string(s: &str) -> String {
-    let mut out = String::from("\"");
-    for ch in s.chars() {
-        match ch {
-            '"' => out.push_str("\\\""),
-            '\\' => out.push_str("\\\\"),
-            '\n' => out.push_str("\\n"),
-            '\t' => out.push_str("\\t"),
-            c => out.push(c),
-        }
-    }
-    out.push('"');
-    out
 }
 
 fn format_escape(s: &str) -> String {
@@ -1001,13 +975,13 @@ impl<'a> Module<'a> {
         let e = strip_parens(init);
         match e {
             Expression::NumericLiteral(n) if n.value.fract() == 0.0 => {
-                self.consts.insert(name, (format!("{}", n.value as i64), Ty::Int));
+                self.consts.insert(name, (Expr::Int(n.value as i64), Ty::Int));
             }
             Expression::BooleanLiteral(b) => {
-                self.consts.insert(name, (b.value.to_string(), Ty::Bool));
+                self.consts.insert(name, (Expr::Bool(b.value), Ty::Bool));
             }
             Expression::StringLiteral(s) => {
-                self.consts.insert(name, (p_string(&js(s.value)), Ty::Str));
+                self.consts.insert(name, (Expr::Str(js(s.value)), Ty::Str));
             }
             Expression::CallExpression(c) => {
                 if callee_ident(c) == Some("events") {
@@ -1928,7 +1902,7 @@ impl<'a> Module<'a> {
                 cx.bind(
                     n,
                     Binding {
-                        code: pn.clone(),
+                        e: local(&pn),
                         ty: t.clone(),
                         mutable: false,
                     },
@@ -1992,32 +1966,38 @@ impl<'a> Module<'a> {
         }
         // Keep a site marker only where one state sends the same event from several places,
         // or inside a ctx helper.
-        let keep: HashSet<String> = {
-            let sites = self.sites.borrow();
-            let forced = self.forced_sites.borrow();
-            self.site_list
-                .borrow()
-                .iter()
-                .enumerate()
-                .filter(|(i, (k, _))| {
-                    forced.contains(i) || sites.get(k).is_some_and(|v| v.len() > 1)
-                })
-                .map(|(i, _)| format!("print \"{SITE_MARKER}{i}\";"))
-                .collect()
-        };
+        let keep = self.kept_sites();
+        fn retain_sites(stmts: &mut Vec<Stmt>, keep: &HashSet<u32>) {
+            stmts.retain(|s| !matches!(s.kind, StmtKind::Site(id) if !keep.contains(&id)));
+            for s in stmts {
+                s.blocks_mut(&mut |b| retain_sites(b, keep));
+            }
+        }
         for b in bodies
             .values_mut()
             .chain(init_bodies.values_mut())
             .chain(helper_bodies.values_mut().map(|h| &mut h.body))
         {
-            b.lines.retain(|l| {
-                !l.text.starts_with(&format!("print \"{SITE_MARKER}")) || keep.contains(&l.text)
-            });
+            retain_sites(&mut b.stmts, &keep);
         }
         self.bodies = bodies;
         self.init_bodies = init_bodies;
         self.helper_bodies = helper_bodies;
         self.func_bodies = func_bodies;
+    }
+
+    /// The site markers that stay: where one state sends the same event from several
+    /// places, or inside a ctx helper.
+    fn kept_sites(&self) -> HashSet<u32> {
+        let sites = self.sites.borrow();
+        let forced = self.forced_sites.borrow();
+        self.site_list
+            .borrow()
+            .iter()
+            .enumerate()
+            .filter(|(i, (k, _))| forced.contains(i) || sites.get(k).is_some_and(|v| v.len() > 1))
+            .map(|(i, _)| i as u32)
+            .collect()
     }
 
     /// Ctx helper `hn` as a P function of machine `mn`.
@@ -2040,7 +2020,7 @@ impl<'a> Module<'a> {
             cx.bind(
                 n,
                 Binding {
-                    code: pn.clone(),
+                    e: local(&pn),
                     ty: t.clone(),
                     mutable: false,
                 },
@@ -2116,7 +2096,7 @@ impl<'a> Module<'a> {
                     cx.bind(
                         n,
                         Binding {
-                            code: pn.clone(),
+                            e: local(&pn),
                             ty: ev.payload.clone(),
                             mutable: false,
                         },
@@ -2155,7 +2135,7 @@ impl<'a> Module<'a> {
                         cx.bind(
                             local.name.as_str(),
                             Binding {
-                                code: format!("{pn}.{k}"),
+                                e: Expr::Field(Expr::Local(pn.clone()).boxed(), k),
                                 ty: t.clone(),
                                 mutable: false,
                             },
@@ -2219,7 +2199,7 @@ impl<'a> Module<'a> {
             }
             cx.cur = Some(v.span);
             if let Some(pe) = cx.expr(v.init, Some(&v.ty)) {
-                cx.push(format!("{} = {};", v.pname, pe.code));
+                cx.push(StmtKind::Assign(Expr::Var(v.pname.clone()), pe.e));
                 any = true;
             }
         }
@@ -2240,7 +2220,10 @@ impl<'a> Module<'a> {
                     .iter()
                     .find(|v| v.name == *f)
                     .expect("checked at ctx.new");
-                cx.push(format!("{0} = init.{0};", v.pname));
+                cx.push(StmtKind::Assign(
+                    Expr::Var(v.pname.clone()),
+                    Expr::Field(Expr::Local("init".into()).boxed(), v.pname.clone()),
+                ));
             }
             param = Some(("init".to_string(), ty));
             any = true;
@@ -2249,213 +2232,154 @@ impl<'a> Module<'a> {
             return None;
         }
         cx.cur = Some(m.initial_span);
-        cx.push(format!("goto {};", m.initial));
+        cx.push(StmtKind::Goto(m.initial.clone()));
         Some(cx.finish(param))
     }
 
     // ---- pass 3: emit -----------------------------------------------------------------
 
-    fn emit(&self, index: LineIndex) -> Lowered {
-        let mut w = Writer::default();
-        w.line(
-            0,
-            format!("// Generated by tsp from {}. Do not edit.", self.file),
-            None,
-        );
-        for (name, members) in self.enums.borrow().iter() {
-            w.line(0, format!("enum {name} {{ {} }}", members.join(", ")), None);
-        }
-        if !self.enums.borrow().is_empty() {
-            w.blank();
-        }
-        for e in &self.events {
-            let text = match &e.payload {
-                Ty::Void => format!("event {};", e.name),
-                t => format!("event {}: {};", e.name, t.p()),
-            };
-            w.line(0, text, Some(e.span));
-        }
-        w.blank();
-        for en in self.printed_enums.borrow().iter() {
-            // P's format prints enum values as integers; TS prints the string.
-            w.line(
-                0,
-                format!("fun {}(v: {en}): string {{", enum_name_fn(en)),
-                None,
-            );
-            let members = self.enum_members(en);
-            for m in &members[..members.len().saturating_sub(1)] {
-                w.line(
-                    1,
-                    format!("if (v == {m}) {{ return {}; }}", p_string(m)),
-                    None,
-                );
-            }
-            if let Some(last) = members.last() {
-                w.line(1, format!("return {};", p_string(last)), None);
-            }
-            w.line(0, "}".into(), None);
-            w.blank();
-        }
-        for f in &self.funcs {
-            let Some(b) = self.func_bodies.get(&f.name) else {
-                continue;
-            };
-            let params: Vec<String> = f
-                .params
-                .iter()
-                .map(|(n, t)| format!("{n}: {}", t.p()))
-                .collect();
-            let ret = if f.ret == Ty::Void {
-                String::new()
-            } else {
-                format!(": {}", f.ret.p())
-            };
-            w.line(
-                0,
-                format!("fun {}({}){ret} {{", f.name, params.join(", ")),
-                Some(f.span),
-            );
-            w.body(1, b);
-            w.line(0, "}".into(), None);
-            w.blank();
-        }
-        let mut states = HashMap::new();
-        let mut machines = BTreeMap::new();
-        for m in &self.machines {
-            machines.insert(m.name.clone(), m.span);
-            let header = if m.is_spec {
-                let obs: Vec<&str> = m.observes.iter().map(|(e, _)| e.as_str()).collect();
-                format!("spec {} observes {} {{", m.name, obs.join(", "))
-            } else {
-                format!("machine {} {{", m.name)
-            };
-            w.line(0, header, Some(m.span));
-            for v in &m.vars {
-                w.line(1, format!("var {}: {};", v.pname, v.ty.p()), Some(v.span));
-            }
-            let mut helpers: Vec<(&String, &HelperBody)> = self
-                .helper_bodies
-                .iter()
-                .filter(|((mn, _), _)| *mn == m.name)
-                .map(|((_, hn), v)| (hn, v))
-                .collect();
-            helpers.sort_by_key(|(hn, _)| self.handler_fns[hn.as_str()].span.start);
-            for (
-                hn,
-                HelperBody {
-                    params,
-                    ret,
-                    body: b,
-                },
-            ) in helpers
-            {
-                let params: Vec<String> = params
+    /// The program, from the declarations and lowered bodies.
+    fn program(&self) -> ir::Program {
+        let handler = |span: TsSpan, b: Option<&Body>| {
+            b.map(|b| ir::Handler {
+                span,
+                body: b.clone(),
+            })
+        };
+        let body_of = |m: &str, s: &str, slot: String| {
+            self.bodies.get(&(m.to_string(), s.to_string(), slot))
+        };
+        let machines = self
+            .machines
+            .iter()
+            .map(|m| {
+                let mut helpers: Vec<(&String, &HelperBody)> = self
+                    .helper_bodies
                     .iter()
-                    .map(|(n, t)| format!("{n}: {}", t.p()))
+                    .filter(|((mn, _), _)| *mn == m.name)
+                    .map(|((_, hn), v)| (hn, v))
                     .collect();
-                let ret = if *ret == Ty::Void {
-                    String::new()
-                } else {
-                    format!(": {}", ret.p())
-                };
-                let span = self.handler_fns[hn.as_str()].span.into();
-                w.line(
-                    1,
-                    format!("fun {hn}({}){ret} {{", params.join(", ")),
-                    Some(span),
-                );
-                w.body(2, b);
-                w.line(1, "}".into(), None);
-            }
-            let init = self.init_bodies.get(&m.name);
-            if let Some(b) = init {
-                w.line(
-                    1,
-                    format!("start state {INIT_STATE} {{"),
-                    Some(m.initial_span),
-                );
-                w.handler(2, "entry", b, Some(m.span));
-                w.line(1, "}".into(), None);
-            }
-            for s in &m.states {
-                states.insert((m.name.clone(), s.name.clone()), s.span);
-                let mut prefix = String::new();
-                if init.is_none() && s.name == m.initial {
-                    prefix.push_str("start ");
+                helpers.sort_by_key(|(hn, _)| self.handler_fns[hn.as_str()].span.start);
+                ir::Machine {
+                    name: m.name.clone(),
+                    span: m.span,
+                    is_spec: m.is_spec,
+                    observes: m.observes.iter().map(|(e, _)| e.clone()).collect(),
+                    vars: m
+                        .vars
+                        .iter()
+                        .map(|v| ir::Var {
+                            name: v.pname.clone(),
+                            ty: v.ty.clone(),
+                            span: v.span,
+                        })
+                        .collect(),
+                    funs: helpers
+                        .into_iter()
+                        .map(|(hn, h)| ir::Fun {
+                            name: hn.clone(),
+                            params: h.params.clone(),
+                            ret: h.ret.clone(),
+                            body: h.body.clone(),
+                            span: self.handler_fns[hn.as_str()].span.into(),
+                        })
+                        .collect(),
+                    initial: m.initial.clone(),
+                    initial_span: m.initial_span,
+                    init: handler(m.span, self.init_bodies.get(&m.name)),
+                    states: m
+                        .states
+                        .iter()
+                        .map(|s| ir::State {
+                            name: s.name.clone(),
+                            span: s.span,
+                            hot: s.hot,
+                            cold: s.cold,
+                            entry: s.entry.as_ref().and_then(|(sp, _)| {
+                                handler(*sp, body_of(&m.name, &s.name, "entry".into()))
+                            }),
+                            exit: s.exit.as_ref().and_then(|(sp, _)| {
+                                handler(*sp, body_of(&m.name, &s.name, "exit".into()))
+                            }),
+                            on: s
+                                .on
+                                .iter()
+                                .filter_map(|h| {
+                                    let b = body_of(&m.name, &s.name, format!("on:{}", h.event));
+                                    handler(h.span, b).map(|x| (h.event.clone(), x))
+                                })
+                                .collect(),
+                            ignore: s.ignore.clone(),
+                            defer: s.defer.clone(),
+                        })
+                        .collect(),
                 }
-                if s.hot {
-                    prefix.push_str("hot ");
-                }
-                if s.cold {
-                    prefix.push_str("cold ");
-                }
-                w.line(1, format!("{prefix}state {} {{", s.name), Some(s.span));
-                if let (Some((span, _)), Some(b)) = (
-                    &s.entry,
-                    self.bodies
-                        .get(&(m.name.clone(), s.name.clone(), "entry".into())),
-                ) {
-                    w.handler(2, "entry", b, Some(*span));
-                }
-                if let (Some((span, _)), Some(b)) = (
-                    &s.exit,
-                    self.bodies
-                        .get(&(m.name.clone(), s.name.clone(), "exit".into())),
-                ) {
-                    w.handler(2, "exit", b, Some(*span));
-                }
-                for h in &s.on {
-                    if let Some(b) = self.bodies.get(&(
-                        m.name.clone(),
-                        s.name.clone(),
-                        format!("on:{}", h.event),
-                    )) {
-                        w.handler(2, &format!("on {} do", h.event), b, Some(h.span));
+            })
+            .collect();
+        ir::Program {
+            file: self.file.clone(),
+            enums: self.enums.borrow().clone(),
+            events: self
+                .events
+                .iter()
+                .map(|e| ir::Event {
+                    name: e.name.clone(),
+                    payload: e.payload.clone(),
+                    span: e.span,
+                })
+                .collect(),
+            enum_names: self.printed_enums.borrow().iter().cloned().collect(),
+            funs: self
+                .funcs
+                .iter()
+                .filter_map(|f| {
+                    let b = self.func_bodies.get(&f.name)?;
+                    Some(ir::Fun {
+                        name: f.name.clone(),
+                        params: f.params.clone(),
+                        ret: f.ret.clone(),
+                        body: b.clone(),
+                        span: f.span,
+                    })
+                })
+                .collect(),
+            machines,
+            tests: self
+                .tests
+                .iter()
+                .map(|t| {
+                    let mut ms: Vec<String> = t.machines.iter().map(|(n, _)| n.clone()).collect();
+                    if !ms.contains(&t.main.0) {
+                        ms.insert(0, t.main.0.clone());
                     }
-                }
-                for (ev, span) in &s.ignore {
-                    w.line(2, format!("ignore {ev};"), Some(*span));
-                }
-                for (ev, span) in &s.defer {
-                    w.line(2, format!("defer {ev};"), Some(*span));
-                }
-                w.line(1, "}".into(), None);
-            }
-            w.line(0, "}".into(), None);
-            w.blank();
+                    ir::Test {
+                        name: t.name.clone(),
+                        span: t.span,
+                        main: t.main.0.clone(),
+                        machines: ms,
+                        asserts: t.asserts.iter().map(|(n, _)| n.clone()).collect(),
+                    }
+                })
+                .collect(),
         }
-        let mut tests = Vec::new();
-        for t in &self.tests {
-            let mut ms: Vec<&str> = t.machines.iter().map(|(n, _)| n.as_str()).collect();
-            if !ms.contains(&t.main.0.as_str()) {
-                ms.insert(0, &t.main.0);
-            }
-            let asserts = if t.asserts.is_empty() {
-                String::new()
-            } else {
-                let a: Vec<&str> = t.asserts.iter().map(|(n, _)| n.as_str()).collect();
-                format!("assert {} in ", a.join(", "))
-            };
-            w.line(
-                0,
-                format!(
-                    "test {} [main = {}]: {asserts}{{ {} }};",
-                    t.name,
-                    t.main.0,
-                    ms.join(", ")
-                ),
-                Some(t.span),
-            );
-            tests.push((t.name.clone(), t.span));
-        }
+    }
+
+    fn emit(&self, index: LineIndex) -> Lowered {
+        let program = self.program();
+        let (p_source, line_spans) = crate::p::print(&program);
+        let kept = self.kept_sites();
         Lowered {
             file: self.file.clone(),
+            program,
             index,
-            p_source: w.out,
-            line_spans: w.spans,
-            machines,
-            states,
+            p_source,
+            line_spans,
+            machines: self.machines.iter().map(|m| (m.name.clone(), m.span)).collect(),
+            states: self
+                .machines
+                .iter()
+                .flat_map(|m| m.states.iter().map(move |s| ((m.name.clone(), s.name.clone()), s.span)))
+                .collect(),
             events: self
                 .events
                 .iter()
@@ -2467,19 +2391,14 @@ impl<'a> Module<'a> {
                 .map(|e| (e.name.clone(), e.payload.clone()))
                 .collect(),
             sites: self.sites.borrow().clone(),
-            site_ids: {
-                let sites = self.sites.borrow();
-                self.site_list
-                    .borrow()
-                    .iter()
-                    .enumerate()
-                    .filter(|(i, (k, _))| {
-                        self.forced_sites.borrow().contains(i)
-                            || sites.get(k).is_some_and(|v| v.len() > 1)
-                    })
-                    .map(|(i, (_, sp))| (i as u32, *sp))
-                    .collect()
-            },
+            site_ids: self
+                .site_list
+                .borrow()
+                .iter()
+                .enumerate()
+                .filter(|(i, _)| kept.contains(&(*i as u32)))
+                .map(|(i, (_, sp))| (i as u32, *sp))
+                .collect(),
             handlers: self
                 .machines
                 .iter()
@@ -2491,15 +2410,10 @@ impl<'a> Module<'a> {
                     })
                 })
                 .collect(),
-            tests,
+            tests: self.tests.iter().map(|t| (t.name.clone(), t.span)).collect(),
             enums: self.enums.borrow().clone(),
         }
     }
-}
-
-/// The generated function that turns a value of enum `en` into its name.
-fn enum_name_fn(en: &str) -> String {
-    format!("TspName_{en}")
 }
 
 fn is_p_ident(s: &str) -> bool {
@@ -2526,73 +2440,38 @@ fn is_default_init(e: &Expression) -> bool {
     }
 }
 
-#[derive(Default)]
-struct Writer {
-    out: String,
-    spans: Vec<Option<TsSpan>>,
-}
-
-impl Writer {
-    fn line(&mut self, indent: usize, text: String, span: Option<TsSpan>) {
-        self.out.push_str(&"  ".repeat(indent));
-        self.out.push_str(&text);
-        self.out.push('\n');
-        self.spans.push(span);
-    }
-
-    fn blank(&mut self) {
-        self.out.push('\n');
-        self.spans.push(None);
-    }
-
-    fn body(&mut self, indent: usize, b: &Body) {
-        for (n, t) in &b.locals {
-            self.line(indent, format!("var {n}: {};", t.p()), None);
-        }
-        for l in &b.lines {
-            self.line(indent + l.indent, l.text.clone(), l.span);
-        }
-    }
-
-    fn handler(&mut self, indent: usize, head: &str, b: &Body, span: Option<TsSpan>) {
-        let param = match &b.param {
-            Some((n, t)) => format!(" ({n}: {})", t.p()),
-            None => String::new(),
-        };
-        self.line(indent, format!("{head}{param} {{"), span);
-        // Local declarations map to the handler, so an error in one points at it.
-        for (n, t) in &b.locals {
-            self.line(indent + 1, format!("var {n}: {};", t.p()), span);
-        }
-        for l in &b.lines {
-            self.line(indent + 1 + l.indent, l.text.clone(), l.span);
-        }
-        self.line(indent, "}".into(), None);
-    }
-}
-
 // ---------------------------------------------------------------------------------------
 // Function bodies
 
 #[derive(Clone)]
 struct Binding {
-    code: String,
+    e: Expr,
     ty: Ty,
     mutable: bool,
 }
 
+/// A lowered expression and its type.
 struct PE {
-    code: String,
+    e: Expr,
     ty: Ty,
 }
 
 impl PE {
-    fn new(code: impl Into<String>, ty: Ty) -> PE {
-        PE {
-            code: code.into(),
-            ty,
-        }
+    fn new(e: Expr, ty: Ty) -> PE {
+        PE { e, ty }
     }
+}
+
+fn local(name: &str) -> Expr {
+    Expr::Local(name.to_string())
+}
+
+fn not(e: Expr) -> Expr {
+    Expr::Unary(UnOp::Not, e.boxed())
+}
+
+fn paren(e: Expr) -> Expr {
+    Expr::Paren(e.boxed())
 }
 
 struct FnCx<'m, 'a> {
@@ -2605,8 +2484,8 @@ struct FnCx<'m, 'a> {
     params: Vec<(String, Ty)>,
     locals: Vec<(String, Ty)>,
     taken: HashSet<String>,
-    lines: Vec<Line>,
-    indent: usize,
+    /// Statement lists being built, innermost last.
+    blocks: Vec<Vec<Stmt>>,
     cur: Option<TsSpan>,
     ret: Option<Ty>,
     loops: usize,
@@ -2640,8 +2519,7 @@ impl<'m, 'a> FnCx<'m, 'a> {
             params: Vec::new(),
             locals: Vec::new(),
             taken,
-            lines: Vec::new(),
-            indent: 0,
+            blocks: vec![Vec::new()],
             cur: None,
             ret: None,
             loops: 0,
@@ -2682,7 +2560,7 @@ impl<'m, 'a> FnCx<'m, 'a> {
             if self.in_helper {
                 self.m.forced_sites.borrow_mut().insert(id);
             }
-            self.push(format!("print \"{SITE_MARKER}{id}\";"));
+            self.push(StmtKind::Site(id as u32));
         }
     }
 
@@ -2723,19 +2601,49 @@ impl<'m, 'a> FnCx<'m, 'a> {
         self.scopes.iter().rev().find_map(|s| s.get(name))
     }
 
-    fn push(&mut self, text: String) {
-        self.lines.push(Line {
-            indent: self.indent,
-            text,
-            span: self.cur,
+    fn push(&mut self, kind: StmtKind) {
+        let span = self.cur;
+        self.blocks
+            .last_mut()
+            .expect("block")
+            .push(Stmt { span, kind });
+    }
+
+    /// Starts a nested statement list.
+    fn open(&mut self) {
+        self.blocks.push(Vec::new());
+    }
+
+    /// Ends the statement list `open` started.
+    fn close(&mut self) -> Vec<Stmt> {
+        self.blocks.pop().expect("open block")
+    }
+
+    /// How many statements the current list has, to take the ones after it with `since`.
+    fn mark(&self) -> usize {
+        self.blocks.last().expect("block").len()
+    }
+
+    /// The statements pushed since `mark`, removed from the current list.
+    fn since(&mut self, mark: usize) -> Vec<Stmt> {
+        self.blocks.last_mut().expect("block").drain(mark..).collect()
+    }
+
+    /// `if (cond) { body }`, at the current span.
+    fn push_if(&mut self, cond: Expr, body: Vec<Stmt>, els: Option<Vec<Stmt>>) {
+        let span = self.cur;
+        self.push(StmtKind::If {
+            arms: vec![Arm { cond, body, span }],
+            els: els.map(|b| (b, span)),
         });
     }
 
-    fn finish(self, param: Option<(String, Ty)>) -> Body {
+    fn finish(mut self, param: Option<(String, Ty)>) -> Body {
+        let stmts = self.blocks.pop().expect("body");
         Body {
             param,
             locals: self.locals,
-            lines: self.lines,
+            stmts,
         }
     }
 
@@ -2866,15 +2774,16 @@ impl<'m, 'a> FnCx<'m, 'a> {
         }
     }
 
-    fn block(&mut self, s: &'a Statement<'a>) {
-        self.indent += 1;
+    /// The statements of `s`, a block or a single statement, in a scope of their own.
+    fn block(&mut self, s: &'a Statement<'a>) -> Vec<Stmt> {
+        self.open();
         self.scopes.push(HashMap::new());
         match s {
             Statement::BlockStatement(b) => self.stmts(&b.body),
             other => self.stmt(other),
         }
         self.scopes.pop();
-        self.indent -= 1;
+        self.close()
     }
 
     fn stmt(&mut self, s: &'a Statement<'a>) {
@@ -2891,46 +2800,49 @@ impl<'m, 'a> FnCx<'m, 'a> {
             Statement::VariableDeclaration(v) => self.var_decl(v),
             Statement::IfStatement(i) => {
                 let Some(c) = self.cond(&i.test) else { return };
+                let then = self.block(&i.consequent);
+                let els = i.alternate.as_ref().map(|alt| {
+                    let sp: TsSpan = alt.span().into();
+                    (self.block(alt), Some(sp))
+                });
                 self.cur = Some(span);
-                self.push(format!("if ({c}) {{"));
-                self.block(&i.consequent);
-                if let Some(alt) = &i.alternate {
-                    self.cur = Some(alt.span().into());
-                    self.push("} else {".into());
-                    self.block(alt);
-                }
-                self.push("}".into());
+                self.push(StmtKind::If {
+                    arms: vec![Arm {
+                        cond: c,
+                        body: then,
+                        span: Some(span),
+                    }],
+                    els,
+                });
             }
             Statement::WhileStatement(w) => {
-                let mark = self.lines.len();
+                let mark = self.mark();
                 let Some(c) = self.cond(&w.test) else { return };
-                self.cur = Some(span);
+                let pre = self.since(mark);
                 self.loops += 1;
-                if self.lines.len() > mark {
-                    // The condition needs statements: re-evaluate them every iteration.
-                    let pre: Vec<Line> = self.lines.drain(mark..).collect();
-                    self.push("while (true) {".into());
-                    for mut l in pre {
-                        l.indent += 1;
-                        self.lines.push(l);
-                    }
-                    self.indent += 1;
-                    self.push(format!("if (!({c})) {{ break; }}"));
-                    self.indent -= 1;
-                } else {
-                    self.push(format!("while ({c}) {{"));
-                }
-                self.block(&w.body);
-                self.push("}".into());
+                let body = self.block(&w.body);
                 self.loops -= 1;
+                self.cur = Some(span);
+                if pre.is_empty() {
+                    self.push(StmtKind::While(c, body));
+                } else {
+                    // The condition needs statements: re-evaluate them every iteration.
+                    let mut all = pre;
+                    all.push(Stmt {
+                        span: Some(span),
+                        kind: StmtKind::BreakUnless(c),
+                    });
+                    all.extend(body);
+                    self.push(StmtKind::While(Expr::Bool(true), all));
+                }
             }
             Statement::ForOfStatement(f) => self.for_of(f),
             Statement::ReturnStatement(r) => match (&r.argument, self.ret.clone()) {
-                (None, _) => self.push("return;".into()),
+                (None, _) => self.push(StmtKind::Return(None)),
                 (Some(a), Some(rt)) if rt != Ty::Void => {
                     if let Some(pe) = self.expr(a, Some(&rt)) {
                         self.check_fits(&pe, &rt, a.span().into());
-                        self.push(format!("return {};", pe.code));
+                        self.push(StmtKind::Return(Some(pe.e)));
                     }
                 }
                 (Some(a), _) => self.err(
@@ -2946,7 +2858,7 @@ impl<'m, 'a> FnCx<'m, 'a> {
                         "`break` is only allowed in a loop or switch",
                     ));
                 } else {
-                    self.push("break;".into());
+                    self.push(StmtKind::Break);
                 }
             }
             Statement::ContinueStatement(c) => {
@@ -2957,7 +2869,7 @@ impl<'m, 'a> FnCx<'m, 'a> {
                         "`continue` is only allowed in a loop",
                     ));
                 } else {
-                    self.push("continue;".into());
+                    self.push(StmtKind::Continue);
                 }
             }
             Statement::SwitchStatement(sw) => self.switch(sw),
@@ -2986,7 +2898,7 @@ impl<'m, 'a> FnCx<'m, 'a> {
         }
     }
 
-    fn cond(&mut self, e: &'a Expression<'a>) -> Option<String> {
+    fn cond(&mut self, e: &'a Expression<'a>) -> Option<Expr> {
         let pe = self.expr(e, Some(&Ty::Bool))?;
         if pe.ty != Ty::Bool {
             self.err(
@@ -2999,7 +2911,7 @@ impl<'m, 'a> FnCx<'m, 'a> {
             );
             return None;
         }
-        Some(pe.code)
+        Some(pe.e)
     }
 
     fn var_decl(&mut self, v: &'a VariableDeclaration<'a>) {
@@ -3068,11 +2980,11 @@ impl<'m, 'a> FnCx<'m, 'a> {
                 continue;
             }
             let pn = self.local(name, ty.clone());
-            self.push(format!("{pn} = {};", pe.code));
+            self.push(StmtKind::Assign(local(&pn), pe.e));
             self.bind(
                 name,
                 Binding {
-                    code: pn,
+                    e: local(&pn),
                     ty,
                     mutable,
                 },
@@ -3134,28 +3046,28 @@ impl<'m, 'a> FnCx<'m, 'a> {
         let pn = self.local(id.name.as_str(), elem.clone());
         self.cur = Some(span);
         // P can't iterate an expression that isn't a variable reliably; copy it first.
-        let src = if is_p_ident(&coll.code) {
-            coll.code
+        let src = if coll.e.is_simple() {
+            coll.e
         } else {
             let t = self.local("coll", coll.ty.clone());
-            self.push(format!("{t} = {};", coll.code));
-            t
+            self.push(StmtKind::Assign(local(&t), coll.e));
+            local(&t)
         };
-        self.push(format!("foreach ({pn} in {src}) {{"));
         self.loops += 1;
         self.scopes.push(HashMap::new());
         self.bind(
             id.name.as_str(),
             Binding {
-                code: pn,
+                e: local(&pn),
                 ty: elem,
                 mutable: false,
             },
         );
-        self.block(&f.body);
+        let body = self.block(&f.body);
         self.scopes.pop();
         self.loops -= 1;
-        self.push("}".into());
+        self.cur = Some(span);
+        self.push(StmtKind::Foreach(pn, src, body));
     }
 
     fn switch(&mut self, sw: &'a SwitchStatement<'a>) {
@@ -3163,12 +3075,12 @@ impl<'m, 'a> FnCx<'m, 'a> {
         let Some(disc) = self.expr(&sw.discriminant, None) else {
             return;
         };
-        let d = if is_p_ident(&disc.code) {
-            disc.code.clone()
+        let d = if disc.e.is_simple() {
+            disc.e.clone()
         } else {
             let t = self.local("sw", disc.ty.clone());
-            self.push(format!("{t} = {};", disc.code));
-            t
+            self.push(StmtKind::Assign(local(&t), disc.e.clone()));
+            local(&t)
         };
         // Group fall-through labels: `case "A": case "B": body`.
         let mut groups: Vec<(Vec<&'a Expression<'a>>, bool, &'a [Statement<'a>], TsSpan)> =
@@ -3220,7 +3132,7 @@ impl<'m, 'a> FnCx<'m, 'a> {
             ));
             pending_default = false;
         }
-        let mut first = true;
+        let mut arms = Vec::new();
         let mut default_body = None;
         for (tests, is_default, body, cspan) in groups {
             if is_default {
@@ -3229,42 +3141,47 @@ impl<'m, 'a> FnCx<'m, 'a> {
                     continue;
                 }
             }
-            let mut conds = Vec::new();
+            let mut cond: Option<Expr> = None;
             for t in tests {
                 let Some(pe) = self.expr(t, Some(&disc.ty)) else {
                     return;
                 };
-                conds.push(format!("{d} == {}", pe.code));
+                let eq = Expr::Binary(BinOp::Eq, d.clone().boxed(), pe.e.boxed());
+                cond = Some(match cond {
+                    None => eq,
+                    Some(c) => Expr::Binary(BinOp::Or, c.boxed(), eq.boxed()),
+                });
             }
             self.cur = Some(cspan);
-            self.push(format!(
-                "{}if ({}) {{",
-                if first { "" } else { "} else " },
-                conds.join(" || ")
-            ));
-            first = false;
-            self.indent += 1;
+            self.open();
             self.scopes.push(HashMap::new());
             self.stmts(body);
             self.scopes.pop();
-            self.indent -= 1;
+            let body = self.close();
+            arms.push(Arm {
+                cond: cond.expect("a case has a test"),
+                body,
+                span: Some(cspan),
+            });
             self.cur = Some(span);
         }
+        let mut els = None;
         if let Some((body, cspan)) = default_body {
             self.cur = Some(cspan);
-            if !first {
-                self.push("} else {".into());
-                self.indent += 1;
-            }
-            self.scopes.push(HashMap::new());
-            self.stmts(body);
-            self.scopes.pop();
-            if !first {
-                self.indent -= 1;
+            if arms.is_empty() {
+                self.scopes.push(HashMap::new());
+                self.stmts(body);
+                self.scopes.pop();
+            } else {
+                self.open();
+                self.scopes.push(HashMap::new());
+                self.stmts(body);
+                self.scopes.pop();
+                els = Some((self.close(), Some(cspan)));
             }
         }
-        if !first {
-            self.push("}".into());
+        if !arms.is_empty() {
+            self.push(StmtKind::If { arms, els });
         }
     }
 
@@ -3346,16 +3263,13 @@ impl<'m, 'a> FnCx<'m, 'a> {
                 let Some(rhs) = self.expr(&a.right, Some(&b.ty)) else {
                     return;
                 };
-                let code = match a.operator {
-                    AssignmentOperator::Assign => {
-                        self.check_fits(&rhs, &b.ty, a.right.span().into());
-                        rhs.code
-                    }
-                    AssignmentOperator::Addition => format!("{} + {}", b.code, rhs.code),
-                    AssignmentOperator::Subtraction => format!("{} - {}", b.code, rhs.code),
-                    AssignmentOperator::Multiplication => format!("{} * {}", b.code, rhs.code),
-                    AssignmentOperator::Division => format!("{} / {}", b.code, rhs.code),
-                    AssignmentOperator::Remainder => format!("{} % {}", b.code, rhs.code),
+                let op = match a.operator {
+                    AssignmentOperator::Assign => None,
+                    AssignmentOperator::Addition => Some(BinOp::Add),
+                    AssignmentOperator::Subtraction => Some(BinOp::Sub),
+                    AssignmentOperator::Multiplication => Some(BinOp::Mul),
+                    AssignmentOperator::Division => Some(BinOp::Div),
+                    AssignmentOperator::Remainder => Some(BinOp::Rem),
                     _ => {
                         self.err(Diagnostic::error(
                             "tsp/assign",
@@ -3365,7 +3279,14 @@ impl<'m, 'a> FnCx<'m, 'a> {
                         return;
                     }
                 };
-                self.push(format!("{} = {code};", b.code));
+                let value = match op {
+                    None => {
+                        self.check_fits(&rhs, &b.ty, a.right.span().into());
+                        rhs.e
+                    }
+                    Some(op) => Expr::Binary(op, b.e.clone().boxed(), rhs.e.boxed()),
+                };
+                self.push(StmtKind::Assign(b.e, value));
             }
             Expression::UpdateExpression(u) => {
                 let target = match &u.argument {
@@ -3384,36 +3305,38 @@ impl<'m, 'a> FnCx<'m, 'a> {
                     return;
                 };
                 let op = if u.operator == UpdateOperator::Increment {
-                    "+"
+                    BinOp::Add
                 } else {
-                    "-"
+                    BinOp::Sub
                 };
-                self.push(format!("{} = {} {op} 1;", b.code, b.code));
+                let value = Expr::Binary(op, b.e.clone().boxed(), Expr::Int(1).boxed());
+                self.push(StmtKind::Assign(b.e, value));
             }
             Expression::ConditionalExpression(c) => {
+                let at = self.cur;
                 let Some(t) = self.cond(&c.test) else { return };
-                self.push(format!("if ({t}) {{"));
-                self.indent += 1;
+                self.open();
                 self.expr_stmt(&c.consequent);
-                self.indent -= 1;
-                self.push("} else {".into());
-                self.indent += 1;
+                let then = self.close();
+                self.open();
                 self.expr_stmt(&c.alternate);
-                self.indent -= 1;
-                self.push("}".into());
+                let els = self.close();
+                self.cur = at;
+                self.push_if(t, then, Some(els));
             }
             Expression::LogicalExpression(l) if l.operator != LogicalOperator::Coalesce => {
+                let at = self.cur;
                 let Some(t) = self.cond(&l.left) else { return };
-                let neg = if l.operator == LogicalOperator::Or {
-                    "!"
+                let guard = if l.operator == LogicalOperator::Or {
+                    not(paren(t))
                 } else {
-                    ""
+                    paren(t)
                 };
-                self.push(format!("if ({neg}({t})) {{"));
-                self.indent += 1;
+                self.open();
                 self.expr_stmt(&l.right);
-                self.indent -= 1;
-                self.push("}".into());
+                let then = self.close();
+                self.cur = at;
+                self.push_if(guard, then, None);
             }
             Expression::AwaitExpression(_) => self.err(subset::await_expr(span)),
             _ => {
@@ -3461,16 +3384,16 @@ impl<'m, 'a> FnCx<'m, 'a> {
         }
     }
 
-    /// `, payload` for send/raise/announce, or "" for an event without one.
+    /// The payload of a send/raise/announce: `Some(None)` for an event without one.
     fn payload_arg(
         &mut self,
         c: &'a CallExpression<'a>,
         idx: usize,
         ev: &EventDecl,
-    ) -> Option<String> {
+    ) -> Option<Option<Expr>> {
         let arg = c.arguments.get(idx).and_then(arg_expr);
         match (&ev.payload, arg) {
-            (Ty::Void, None) => Some(String::new()),
+            (Ty::Void, None) => Some(None),
             (Ty::Void, Some(a)) => {
                 self.err(Diagnostic::error(
                     "tsp/payload",
@@ -3490,7 +3413,7 @@ impl<'m, 'a> FnCx<'m, 'a> {
             (t, Some(a)) => {
                 let pe = self.expr(a, Some(t))?;
                 self.check_fits(&pe, t, a.span().into());
-                Some(format!(", {}", pe.code))
+                Some(Some(pe.e))
             }
         }
     }
@@ -3534,14 +3457,23 @@ impl<'m, 'a> FnCx<'m, 'a> {
                     let Some(p) = self.payload_arg(c, 2, ev) else { return };
                     self.cur = Some(span);
                     self.site("send", &ev.name, span);
-                    self.push(format!("send {}, {}{p};", t.code, ev.name));
+                    self.push(StmtKind::Send {
+                        target: t.e,
+                        event: ev.name.clone(),
+                        payload: p,
+                    });
                 }
                 "raise" | "announce" => {
                     let Some(ev) = self.event_arg(c, 0) else { return };
                     let Some(p) = self.payload_arg(c, 1, ev) else { return };
                     self.cur = Some(span);
                     self.site(&op, &ev.name, span);
-                    self.push(format!("{op} {}{p};", ev.name));
+                    let event = ev.name.clone();
+                    self.push(if op == "raise" {
+                        StmtKind::Raise { event, payload: p }
+                    } else {
+                        StmtKind::Announce { event, payload: p }
+                    });
                 }
                 "halt" => {
                     if !c.arguments.is_empty() {
@@ -3549,7 +3481,7 @@ impl<'m, 'a> FnCx<'m, 'a> {
                         return;
                     }
                     self.cur = Some(span);
-                    self.push("raise halt;".to_string());
+                    self.push(StmtKind::Halt);
                 }
                 "goto" => {
                     let Some(a) = c.arguments.first().and_then(arg_expr) else {
@@ -3567,21 +3499,21 @@ impl<'m, 'a> FnCx<'m, 'a> {
                     let Some(cond) = self.cond(a) else { return };
                     let msg = match c.arguments.get(1).and_then(arg_expr) {
                         Some(m) => match self.expr(m, Some(&Ty::Str)) {
-                            Some(pe) if pe.ty == Ty::Str => format!(", {}", pe.code),
+                            Some(pe) if pe.ty == Ty::Str => Some(pe.e),
                             Some(_) => {
                                 self.err(Diagnostic::error("tsp/assert", m.span(), "the message must be a string"));
                                 return;
                             }
                             None => return,
                         },
-                        None => String::new(),
+                        None => None,
                     };
                     self.cur = Some(span);
-                    self.push(format!("assert {cond}{msg};"));
+                    self.push(StmtKind::Assert(cond, msg));
                 }
                 "new" => {
                     if let Some(pe) = self.new_machine(c) {
-                        self.push(format!("{};", pe.code));
+                        self.push(StmtKind::Expr(pe.e));
                     }
                 }
                 "chooseBool" | "choose" | "self" | "vars" => {
@@ -3597,11 +3529,11 @@ impl<'m, 'a> FnCx<'m, 'a> {
             if self.m.handler_fns.contains_key(name) {
                 if let Some(pe) = self.call_helper(c, name) {
                     if pe.ty == Ty::Void {
-                        self.push(format!("{};", pe.code));
+                        self.push(StmtKind::Expr(pe.e));
                     } else {
                         // a helper may have effects, so its unused result is fine
                         let t = self.tmp(pe.ty.clone());
-                        self.push(format!("{t} = {};", pe.code));
+                        self.push(StmtKind::Assign(local(&t), pe.e));
                     }
                 }
                 return;
@@ -3614,7 +3546,7 @@ impl<'m, 'a> FnCx<'m, 'a> {
                             .help("helpers are pure, so calling one without using its result does nothing"));
                         return;
                     }
-                    self.push(format!("{};", pe.code));
+                    self.push(StmtKind::Expr(pe.e));
                 }
                 return;
             }
@@ -3632,16 +3564,12 @@ impl<'m, 'a> FnCx<'m, 'a> {
                     .collect();
                 let Some(parts) = parts else { return };
                 let fmt: Vec<String> = (0..parts.len()).map(|i| format!("{{{i}}}")).collect();
-                let args: Vec<String> = parts.into_iter().map(|p| self.show(p)).collect();
+                let args: Vec<Expr> = parts.into_iter().map(|p| self.show(p)).collect();
                 self.cur = Some(span);
                 if args.is_empty() {
-                    self.push("print \"\";".into());
+                    self.push(StmtKind::Print(Expr::Str(String::new())));
                 } else {
-                    self.push(format!(
-                        "print format({}, {});",
-                        p_string(&fmt.join(" ")),
-                        args.join(", ")
-                    ));
+                    self.push(StmtKind::Print(Expr::Format(fmt.join(" "), args)));
                 }
                 return;
             }
@@ -3694,19 +3622,19 @@ impl<'m, 'a> FnCx<'m, 'a> {
                     return;
                 }
                 self.cur = Some(a.span().into());
-                self.push(format!("goto {name};"));
+                self.push(StmtKind::Goto(name));
             }
             Expression::ConditionalExpression(c) => {
+                let at = self.cur;
                 let Some(t) = self.cond(&c.test) else { return };
-                self.push(format!("if ({t}) {{"));
-                self.indent += 1;
+                self.open();
                 self.goto(&c.consequent);
-                self.indent -= 1;
-                self.push("} else {".into());
-                self.indent += 1;
+                let then = self.close();
+                self.open();
                 self.goto(&c.alternate);
-                self.indent -= 1;
-                self.push("}".into());
+                let els = self.close();
+                self.cur = at;
+                self.push_if(t, then, Some(els));
             }
             other => self.err(
                 Diagnostic::error(
@@ -3767,7 +3695,7 @@ impl<'m, 'a> FnCx<'m, 'a> {
             };
             self.check_fits(&pe, &v.ty, e.span().into());
             self.cur = Some(span);
-            self.push(format!("{} = {};", v.pname, pe.code));
+            self.push(StmtKind::Assign(Expr::Var(v.pname.clone()), pe.e));
             return;
         }
         // Several fields: every value sees the vars as they were before the update
@@ -3792,7 +3720,7 @@ impl<'m, 'a> FnCx<'m, 'a> {
                 };
                 self.check_fits(&pe, &v.ty, e.span().into());
                 self.cur = Some(span);
-                self.push(format!("{} = {};", v.pname, pe.code));
+                self.push(StmtKind::Assign(Expr::Var(v.pname.clone()), pe.e));
                 continue;
             }
             let Some(pe) = self.expr(e, Some(&v.ty)) else {
@@ -3801,11 +3729,11 @@ impl<'m, 'a> FnCx<'m, 'a> {
             self.check_fits(&pe, &v.ty, e.span().into());
             let t = self.local(&format!("new_{}", v.name), v.ty.clone());
             self.cur = Some(span);
-            self.push(format!("{t} = {};", pe.code));
+            self.push(StmtKind::Assign(local(&t), pe.e));
             staged.push((v.pname.clone(), t));
         }
         for (pn, t) in staged {
-            self.push(format!("{pn} = {t};"));
+            self.push(StmtKind::Assign(Expr::Var(pn), local(&t)));
         }
     }
 
@@ -3835,9 +3763,10 @@ impl<'m, 'a> FnCx<'m, 'a> {
             this.ctx_path(e).is_some_and(|p| p == ["vars".to_string(), name.clone()])
         };
         let touches = |this: &Self, e: &Expression| this.may_touch_var(e, &name);
-        let stmt = match self.nested_update(f, &v.pname, &v.ty, c, span, &same, &touches) {
+        let target = Expr::Var(v.pname.clone());
+        let stmt = match self.nested_update(f, &target, &v.ty, c, span, &same, &touches) {
             Some(stmt) => stmt,
-            None => self.collection_update(f, &v.pname, &v.ty, c, span),
+            None => self.collection_update(f, &target, &v.ty, c, span),
         };
         let Some(stmt) = stmt else {
             return true;
@@ -3859,13 +3788,13 @@ impl<'m, 'a> FnCx<'m, 'a> {
     fn nested_update(
         &mut self,
         f: &str,
-        target: &str,
+        target: &Expr,
         ty: &Ty,
         c: &'a CallExpression<'a>,
         span: TsSpan,
         same: &dyn Fn(&Self, &Expression) -> bool,
         touches: &dyn Fn(&Self, &Expression) -> bool,
-    ) -> Option<Option<String>> {
+    ) -> Option<Option<StmtKind>> {
         if f != "put" || c.arguments.len() != 3 {
             return None;
         }
@@ -3916,23 +3845,24 @@ impl<'m, 'a> FnCx<'m, 'a> {
         let (Some(kk), Some(dd)) = (kk, dd) else {
             return Some(None);
         };
-        let slot = format!("{target}[{}]", kk.code);
+        let slot = Expr::Index(target.clone().boxed(), kk.e.clone().boxed());
         let Some(stmt) = self.collection_update(g, &slot, vt, ic, ic.span.into()) else {
             return Some(None);
         };
         self.cur = Some(span);
-        self.push(format!("if (!({} in {target})) {{", kk.code));
-        self.indent += 1;
-        self.push(format!("{slot} = {};", dd.code));
-        self.indent -= 1;
-        self.push("}".into());
+        let missing = not(paren(Expr::In(kk.e.boxed(), target.clone().boxed())));
+        let insert = Stmt {
+            span: self.cur,
+            kind: StmtKind::Assign(slot, dd.e),
+        };
+        self.push_if(missing, vec![insert], None);
         Some(Some(stmt))
     }
 
     /// `x = put(x, k, v)` (or `add`, `remove`, `append`) on a local `x`: `Some(stmt)` with the
     /// in-place P statement (`None` inside after an error), or `None` when it doesn't apply.
     /// Copying `x` into a temp and mutating that would copy the whole collection.
-    fn local_in_place(&mut self, b: &Binding, rhs: &'a Expression<'a>) -> Option<Option<String>> {
+    fn local_in_place(&mut self, b: &Binding, rhs: &'a Expression<'a>) -> Option<Option<StmtKind>> {
         let Expression::CallExpression(c) = strip_parens(rhs) else {
             return None;
         };
@@ -3944,14 +3874,14 @@ impl<'m, 'a> FnCx<'m, 'a> {
         }
         let first = c.arguments.first().and_then(arg_expr)?;
         let name = ident_name(first)?;
-        if self.lookup(name).map(|x| &x.code) != Some(&b.code) {
+        if self.lookup(name).map(|x| &x.e) != Some(&b.e) {
             return None;
         }
         let span: TsSpan = c.span.into();
-        let (code, ty) = (b.code.clone(), b.ty.clone());
+        let (code, ty) = (b.e.clone(), b.ty.clone());
         let local = name.to_string();
         let same = |this: &Self, e: &Expression| {
-            ident_name(e).and_then(|n| this.lookup(n)).map(|x| &x.code) == Some(&code)
+            ident_name(e).and_then(|n| this.lookup(n)).map(|x| &x.e) == Some(&code)
         };
         // Syntactic: any mention of the local's name counts.
         let touches = |this: &Self, e: &Expression| {
@@ -3970,15 +3900,15 @@ impl<'m, 'a> FnCx<'m, 'a> {
         Some(self.collection_update(f, &code, &ty, c, span))
     }
 
-    /// The P statement that applies `put`/`add`/`remove`/`append` to the variable `target`.
+    /// The statement that applies `put`/`add`/`remove`/`append` to `target` in place.
     fn collection_update(
         &mut self,
         f: &str,
-        target: &str,
+        target: &Expr,
         ty: &Ty,
         c: &'a CallExpression<'a>,
         span: TsSpan,
-    ) -> Option<String> {
+    ) -> Option<StmtKind> {
         let args: Vec<&'a Expression<'a>> =
             c.arguments.iter().skip(1).filter_map(arg_expr).collect();
         let need = |n: usize, this: &mut Self| -> bool {
@@ -4000,35 +3930,39 @@ impl<'m, 'a> FnCx<'m, 'a> {
                 }
                 let kk = self.expr(args[0], Some(k))?;
                 let vv = self.expr(args[1], Some(v))?;
-                Some(format!("{target}[{}] = {};", kk.code, vv.code))
+                Some(StmtKind::Assign(
+                    Expr::Index(target.clone().boxed(), kk.e.boxed()),
+                    vv.e,
+                ))
             }
             ("add", Ty::Set(t)) => {
                 if !need(1, self) {
                     return None;
                 }
                 let x = self.expr(args[0], Some(t))?;
-                Some(format!("{target} += ({});", x.code))
+                Some(StmtKind::Add(target.clone(), x.e))
             }
             ("append", Ty::Seq(t)) => {
                 if !need(1, self) {
                     return None;
                 }
                 let x = self.expr(args[0], Some(t))?;
-                Some(format!("{target} += (sizeof({target}), {});", x.code))
+                let end = Expr::Size(target.clone().boxed());
+                Some(StmtKind::Insert(target.clone(), end, x.e))
             }
             ("remove", Ty::Map(k, _)) | ("remove", Ty::Set(k)) => {
                 if !need(1, self) {
                     return None;
                 }
                 let x = self.expr(args[0], Some(k))?;
-                Some(format!("{target} -= ({});", x.code))
+                Some(StmtKind::Remove(target.clone(), x.e))
             }
             ("remove", Ty::Seq(_)) => {
                 if !need(1, self) {
                     return None;
                 }
                 let x = self.expr(args[0], Some(&Ty::Int))?;
-                Some(format!("{target} -= ({});", x.code))
+                Some(StmtKind::Remove(target.clone(), x.e))
             }
             _ => {
                 self.err(Diagnostic::error(
@@ -4078,7 +4012,7 @@ impl<'m, 'a> FnCx<'m, 'a> {
                 .borrow_mut()
                 .entry(mname.to_string())
                 .or_insert((Vec::new(), span));
-            return Some(PE::new(format!("new {mname}()"), Ty::Machine));
+            return Some(PE::new(Expr::New(mname.to_string(), None), Ty::Machine));
         };
         let Expression::ObjectExpression(obj) = strip_parens(init) else {
             self.err(Diagnostic::error(
@@ -4141,7 +4075,7 @@ impl<'m, 'a> FnCx<'m, 'a> {
             }
         }
         if fields.is_empty() {
-            return Some(PE::new(format!("new {mname}()"), Ty::Machine));
+            return Some(PE::new(Expr::New(mname.to_string(), None), Ty::Machine));
         }
         let mut parts = Vec::new();
         for f in &fields {
@@ -4149,14 +4083,12 @@ impl<'m, 'a> FnCx<'m, 'a> {
             let (_, e, _) = given.iter().find(|(k, _, _)| k == f).expect("given");
             let pe = self.expr(e, Some(&v.ty))?;
             self.check_fits(&pe, &v.ty, e.span().into());
-            parts.push(format!("{} = {}", v.pname, pe.code));
+            parts.push((v.pname.clone(), pe.e));
         }
-        let tuple = if parts.len() == 1 {
-            format!("({},)", parts[0])
-        } else {
-            format!("({})", parts.join(", "))
-        };
-        Some(PE::new(format!("new {mname}({tuple})"), Ty::Machine))
+        Some(PE::new(
+            Expr::New(mname.to_string(), Some(Expr::Tuple(parts).boxed())),
+            Ty::Machine,
+        ))
     }
 
     /// A call of ctx helper `name`: `name(ctx, args...)` from a handler or another helper.
@@ -4210,13 +4142,13 @@ impl<'m, 'a> FnCx<'m, 'a> {
             };
             let pe = self.expr(e, Some(t))?;
             self.check_fits(&pe, t, e.span().into());
-            args.push(pe.code);
+            args.push(pe.e);
         }
         self.m
             .helper_uses
             .borrow_mut()
             .insert((m.name.clone(), name.to_string()));
-        Some(PE::new(format!("{name}({})", args.join(", ")), sig.ret))
+        Some(PE::new(Expr::Call(name.to_string(), args), sig.ret))
     }
 
     fn call_func(&mut self, c: &'a CallExpression<'a>, name: &str) -> Option<PE> {
@@ -4241,12 +4173,9 @@ impl<'m, 'a> FnCx<'m, 'a> {
             };
             let pe = self.expr(e, Some(t))?;
             self.check_fits(&pe, t, e.span().into());
-            args.push(pe.code);
+            args.push(pe.e);
         }
-        Some(PE::new(
-            format!("{name}({})", args.join(", ")),
-            f.ret.clone(),
-        ))
+        Some(PE::new(Expr::Call(name.to_string(), args), f.ret.clone()))
     }
 
     fn check_fits(&mut self, pe: &PE, want: &Ty, span: TsSpan) {
@@ -4261,14 +4190,14 @@ impl<'m, 'a> FnCx<'m, 'a> {
 
     // ---- expressions ------------------------------------------------------------------
 
-    /// The P expression that prints `pe` the way TS would (enums by name).
-    fn show(&mut self, pe: PE) -> String {
+    /// The expression that prints `pe` the way TS would (enums by name).
+    fn show(&mut self, pe: PE) -> Expr {
         match &pe.ty {
             Ty::Enum(en) => {
                 self.m.printed_enums.borrow_mut().insert(en.clone());
-                format!("{}({})", enum_name_fn(en), pe.code)
+                Expr::EnumName(en.clone(), pe.e.boxed())
             }
-            _ => pe.code,
+            _ => pe.e,
         }
     }
 
@@ -4281,7 +4210,7 @@ impl<'m, 'a> FnCx<'m, 'a> {
         match e {
             Expression::ParenthesizedExpression(p) => {
                 let inner = self.expr(&p.expression, want)?;
-                Some(PE::new(format!("({})", inner.code), inner.ty))
+                Some(PE::new(paren(inner.e), inner.ty))
             }
             Expression::NumericLiteral(n) => {
                 if n.value.fract() != 0.0 || want == Some(&Ty::Float) {
@@ -4290,20 +4219,16 @@ impl<'m, 'a> FnCx<'m, 'a> {
                             .help("plain `number` lowers to P int (integer division, P overflow); use the `Float` type for floats"));
                         return None;
                     }
-                    let s = format!("{}", n.value);
-                    return Some(PE::new(
-                        if s.contains('.') { s } else { format!("{s}.0") },
-                        Ty::Float,
-                    ));
+                    return Some(PE::new(Expr::Float(n.value), Ty::Float));
                 }
-                Some(PE::new(format!("{}", n.value as i64), Ty::Int))
+                Some(PE::new(Expr::Int(n.value as i64), Ty::Int))
             }
             Expression::StringLiteral(s) => {
                 let v = js(s.value);
                 let v = v.as_str();
                 if let Some(Ty::Enum(en)) = want {
                     if self.m.enum_members(en).iter().any(|m| m == v) {
-                        return Some(PE::new(v, Ty::Enum(en.clone())));
+                        return Some(PE::new(Expr::Enum(v.to_string()), Ty::Enum(en.clone())));
                     }
                     self.err(Diagnostic::error(
                         "tsp/enum",
@@ -4312,12 +4237,14 @@ impl<'m, 'a> FnCx<'m, 'a> {
                     ));
                     return None;
                 }
-                Some(PE::new(p_string(v), Ty::Str))
+                Some(PE::new(Expr::Str(v.to_string()), Ty::Str))
             }
-            Expression::BooleanLiteral(b) => Some(PE::new(b.value.to_string(), Ty::Bool)),
-            Expression::NullLiteral(_) => Some(PE::new("null", Ty::Null)),
+            Expression::BooleanLiteral(b) => Some(PE::new(Expr::Bool(b.value), Ty::Bool)),
+            Expression::NullLiteral(_) => Some(PE::new(Expr::Null, Ty::Null)),
             Expression::TemplateLiteral(t) => {
                 let mut fmt = String::new();
+                // The text without format escapes, for a template with no placeholders.
+                let mut plain = String::new();
                 let mut args = Vec::new();
                 for (i, q) in t.quasis.iter().enumerate() {
                     let raw = q
@@ -4326,6 +4253,7 @@ impl<'m, 'a> FnCx<'m, 'a> {
                         .map(js)
                         .unwrap_or_else(|| q.value.raw.as_str().to_string());
                     fmt.push_str(&format_escape(&raw));
+                    plain.push_str(&raw);
                     if let Some(x) = t.expressions.get(i) {
                         let pe = self.expr(x, None)?;
                         fmt.push_str(&format!("{{{}}}", args.len()));
@@ -4334,12 +4262,9 @@ impl<'m, 'a> FnCx<'m, 'a> {
                     }
                 }
                 if args.is_empty() {
-                    return Some(PE::new(p_string(&fmt), Ty::Str));
+                    return Some(PE::new(Expr::Str(plain), Ty::Str));
                 }
-                Some(PE::new(
-                    format!("format({}, {})", p_string(&fmt), args.join(", ")),
-                    Ty::Str,
-                ))
+                Some(PE::new(Expr::Format(fmt, args), Ty::Str))
             }
             Expression::Identifier(id) => self.ident(id.name.as_str(), span),
             Expression::StaticMemberExpression(s) => self.static_member(s, span),
@@ -4352,11 +4277,11 @@ impl<'m, 'a> FnCx<'m, 'a> {
                 match &obj.ty {
                     Ty::Seq(t) => {
                         let i = self.expr(&c.expression, Some(&Ty::Int))?;
-                        Some(PE::new(format!("{}[{}]", obj.code, i.code), (**t).clone()))
+                        Some(PE::new(Expr::Index(obj.e.boxed(), i.e.boxed()), (**t).clone()))
                     }
                     Ty::Tuple(fields) => match string_lit(&c.expression) {
                         Some(k) => match fields.iter().find(|(f, _)| *f == k) {
-                            Some((_, t)) => Some(PE::new(format!("{}.{k}", obj.code), t.clone())),
+                            Some((_, t)) => Some(PE::new(Expr::Field(obj.e.boxed(), k), t.clone())),
                             None => {
                                 self.err(Diagnostic::error(
                                     "tsp/field",
@@ -4402,7 +4327,7 @@ impl<'m, 'a> FnCx<'m, 'a> {
                             if let Ty::Map(k, v) = &obj.ty {
                                 let key = self.expr(arg_expr(&c.arguments[0])?, Some(k))?;
                                 return Some(PE::new(
-                                    format!("{}[{}]", obj.code, key.code),
+                                    Expr::Index(obj.e.boxed(), key.e.boxed()),
                                     (**v).clone(),
                                 ));
                             }
@@ -4422,7 +4347,7 @@ impl<'m, 'a> FnCx<'m, 'a> {
                 };
                 let pe = self.expr(&a.expression, Some(&t))?;
                 self.check_fits(&pe, &t, a.expression.span().into());
-                Some(PE::new(pe.code, t))
+                Some(PE::new(pe.e, t))
             }
             Expression::TSSatisfiesExpression(a) => self.expr(&a.expression, want),
             Expression::CallExpression(c) => self.call(c, want),
@@ -4447,15 +4372,15 @@ impl<'m, 'a> FnCx<'m, 'a> {
                         return None;
                     }
                 };
-                Some(PE::new(format!("default({})", ty.p()), ty))
+                Some(PE::new(Expr::Default(ty.clone()), ty))
             }
             Expression::ObjectExpression(o) => self.object(o, want, span),
             Expression::ArrayExpression(a) => self.array(a, want, span),
             Expression::BinaryExpression(b) => self.binary(b, span),
             Expression::LogicalExpression(l) => {
-                let op = match l.operator {
-                    LogicalOperator::And => "&&",
-                    LogicalOperator::Or => "||",
+                let (op, bop) = match l.operator {
+                    LogicalOperator::And => ("&&", BinOp::And),
+                    LogicalOperator::Or => ("||", BinOp::Or),
                     LogicalOperator::Coalesce => {
                         self.err(
                             Diagnostic::error("tsp/coalesce", span, "`??` isn't supported")
@@ -4465,7 +4390,7 @@ impl<'m, 'a> FnCx<'m, 'a> {
                     }
                 };
                 let left = self.expr(&l.left, Some(&Ty::Bool))?;
-                let mark = self.lines.len();
+                let mark = self.mark();
                 let right = self.expr(&l.right, Some(&Ty::Bool))?;
                 for (pe, x) in [(&left, &l.left), (&right, &l.right)] {
                     if pe.ty != Ty::Bool {
@@ -4480,29 +4405,25 @@ impl<'m, 'a> FnCx<'m, 'a> {
                         return None;
                     }
                 }
-                if self.lines.len() > mark {
+                if self.mark() > mark {
                     // The right side needs statements: run them only when it is evaluated.
-                    let pre: Vec<Line> = self.lines.drain(mark..).collect();
+                    let mut pre = self.since(mark);
                     let t = self.tmp(Ty::Bool);
-                    self.push(format!("{t} = {};", left.code));
-                    let guard = if op == "&&" {
-                        t.clone()
+                    self.push(StmtKind::Assign(local(&t), left.e));
+                    let guard = if bop == BinOp::And {
+                        local(&t)
                     } else {
-                        format!("!{t}")
+                        not(local(&t))
                     };
-                    self.push(format!("if ({guard}) {{"));
-                    for mut line in pre {
-                        line.indent += 1;
-                        self.lines.push(line);
-                    }
-                    self.indent += 1;
-                    self.push(format!("{t} = {};", right.code));
-                    self.indent -= 1;
-                    self.push("}".into());
-                    return Some(PE::new(t, Ty::Bool));
+                    pre.push(Stmt {
+                        span: self.cur,
+                        kind: StmtKind::Assign(local(&t), right.e),
+                    });
+                    self.push_if(guard, pre, None);
+                    return Some(PE::new(local(&t), Ty::Bool));
                 }
                 Some(PE::new(
-                    format!("{} {op} {}", left.code, right.code),
+                    Expr::Binary(bop, left.e.boxed(), right.e.boxed()),
                     Ty::Bool,
                 ))
             }
@@ -4533,15 +4454,20 @@ impl<'m, 'a> FnCx<'m, 'a> {
                     ));
                     return None;
                 }
-                Some(PE::new(format!("{op}{}", inner.code), inner.ty))
+                let e = match op {
+                    "!" => not(inner.e),
+                    "-" => Expr::Unary(UnOp::Neg, inner.e.boxed()),
+                    _ => inner.e,
+                };
+                Some(PE::new(e, inner.ty))
             }
             Expression::ConditionalExpression(c) => {
                 let test = self.cond(&c.test)?;
-                let mark = self.lines.len();
+                let mark = self.mark();
                 let a = self.expr(&c.consequent, want)?;
-                let a_pre: Vec<Line> = self.lines.drain(mark..).collect();
+                let a_pre = self.since(mark);
                 let b = self.expr(&c.alternate, want.or(Some(&a.ty)))?;
-                let b_pre: Vec<Line> = self.lines.drain(mark..).collect();
+                let b_pre = self.since(mark);
                 let ty = match (want, &a.ty, &b.ty) {
                     (Some(w), _, _) => w.clone(),
                     (None, Ty::Null, t) | (None, t, Ty::Null) => t.clone(),
@@ -4560,26 +4486,15 @@ impl<'m, 'a> FnCx<'m, 'a> {
                     return None;
                 }
                 let t = self.tmp(ty.clone());
-                self.push(format!("if ({test}) {{"));
-                for (pre, v) in [(a_pre, a.code), (b_pre, b.code)]
-                    .into_iter()
-                    .enumerate()
-                    .map(|(i, (pre, v))| ((i, pre), v))
-                {
-                    let (i, pre) = pre;
-                    if i == 1 {
-                        self.push("} else {".into());
-                    }
-                    for mut line in pre {
-                        line.indent += 1;
-                        self.lines.push(line);
-                    }
-                    self.indent += 1;
-                    self.push(format!("{t} = {v};"));
-                    self.indent -= 1;
-                }
-                self.push("}".into());
-                Some(PE::new(t, ty))
+                let [then, els] = [(a_pre, a.e), (b_pre, b.e)].map(|(mut pre, v)| {
+                    pre.push(Stmt {
+                        span: self.cur,
+                        kind: StmtKind::Assign(local(&t), v),
+                    });
+                    pre
+                });
+                self.push_if(test, then, Some(els));
+                Some(PE::new(local(&t), ty))
             }
             Expression::ArrowFunctionExpression(_) | Expression::FunctionExpression(_) => {
                 self.err(subset::closure(span));
@@ -4633,7 +4548,7 @@ impl<'m, 'a> FnCx<'m, 'a> {
 
     fn ident(&mut self, name: &str, span: TsSpan) -> Option<PE> {
         if let Some(b) = self.lookup(name) {
-            return Some(PE::new(b.code.clone(), b.ty.clone()));
+            return Some(PE::new(b.e.clone(), b.ty.clone()));
         }
         if self.ctx_name.as_deref() == Some(name) {
             self.err(
@@ -4642,8 +4557,8 @@ impl<'m, 'a> FnCx<'m, 'a> {
             );
             return None;
         }
-        if let Some((code, ty)) = self.m.consts.get(name) {
-            return Some(PE::new(code.clone(), ty.clone()));
+        if let Some((e, ty)) = self.m.consts.get(name) {
+            return Some(PE::new(e.clone(), ty.clone()));
         }
         if self.m.machine(name).is_some() {
             self.err(
@@ -4686,7 +4601,7 @@ impl<'m, 'a> FnCx<'m, 'a> {
             {
                 ["vars", v] => {
                     return match self.var(v) {
-                        Some(vd) => Some(PE::new(vd.pname.clone(), vd.ty.clone())),
+                        Some(vd) => Some(PE::new(Expr::Var(vd.pname.clone()), vd.ty.clone())),
                         None => {
                             let mname = self.machine.map(|m| m.name.clone()).unwrap_or_default();
                             self.err(Diagnostic::error(
@@ -4707,7 +4622,7 @@ impl<'m, 'a> FnCx<'m, 'a> {
                         ));
                         return None;
                     }
-                    return Some(PE::new("this", Ty::Machine));
+                    return Some(PE::new(Expr::This, Ty::Machine));
                 }
                 ["vars"] => {
                     self.err(Diagnostic::error(
@@ -4752,10 +4667,10 @@ impl<'m, 'a> FnCx<'m, 'a> {
         let obj = self.expr(&s.object, None)?;
         match (&obj.ty, prop) {
             (Ty::Seq(_), "length") | (Ty::Set(_) | Ty::Map(..), "size") => {
-                Some(PE::new(format!("sizeof({})", obj.code), Ty::Int))
+                Some(PE::new(Expr::Size(obj.e.boxed()), Ty::Int))
             }
             (Ty::Tuple(fields), _) => match fields.iter().find(|(f, _)| f == prop) {
-                Some((_, t)) => Some(PE::new(format!("{}.{prop}", obj.code), t.clone())),
+                Some((_, t)) => Some(PE::new(Expr::Field(obj.e.boxed(), prop.to_string()), t.clone())),
                 None => {
                     self.err(Diagnostic::error(
                         "tsp/field",
@@ -4790,7 +4705,7 @@ impl<'m, 'a> FnCx<'m, 'a> {
                 return None;
             }
             return match op.as_str() {
-                "chooseBool" => Some(PE::new("$", Ty::Bool)),
+                "chooseBool" => Some(PE::new(Expr::Nondet, Ty::Bool)),
                 "choose" => {
                     let Some(a) = c.arguments.first().and_then(arg_expr) else {
                         self.err(Diagnostic::error(
@@ -4802,9 +4717,9 @@ impl<'m, 'a> FnCx<'m, 'a> {
                     };
                     let pe = self.expr(a, None)?;
                     match &pe.ty {
-                        Ty::Int => Some(PE::new(format!("choose({})", pe.code), Ty::Int)),
+                        Ty::Int => Some(PE::new(Expr::Choose(pe.e.boxed()), Ty::Int)),
                         t => match t.element() {
-                            Some(el) => Some(PE::new(format!("choose({})", pe.code), el)),
+                            Some(el) => Some(PE::new(Expr::Choose(pe.e.boxed()), el)),
                             None => {
                                 self.err(Diagnostic::error(
                                     "tsp/choose",
@@ -4912,17 +4827,17 @@ impl<'m, 'a> FnCx<'m, 'a> {
             match (&obj.ty, method, args.len()) {
                 (Ty::Map(k, _), "has", 1) | (Ty::Set(k), "has", 1) => {
                     let x = self.expr(args[0], Some(k))?;
-                    return Some(PE::new(format!("({} in {})", x.code, obj.code), Ty::Bool));
+                    return Some(PE::new(paren(Expr::In(x.e.boxed(), obj.e.boxed())), Ty::Bool));
                 }
                 (Ty::Seq(t), "includes", 1) => {
                     let x = self.expr(args[0], Some(t))?;
-                    return Some(PE::new(format!("({} in {})", x.code, obj.code), Ty::Bool));
+                    return Some(PE::new(paren(Expr::In(x.e.boxed(), obj.e.boxed())), Ty::Bool));
                 }
                 (Ty::Map(k, _), "keys", 0) => {
-                    return Some(PE::new(format!("keys({})", obj.code), Ty::Seq(k.clone())))
+                    return Some(PE::new(Expr::Keys(obj.e.boxed()), Ty::Seq(k.clone())))
                 }
                 (Ty::Map(_, v), "values", 0) => {
-                    return Some(PE::new(format!("values({})", obj.code), Ty::Seq(v.clone())))
+                    return Some(PE::new(Expr::Values(obj.e.boxed()), Ty::Seq(v.clone())))
                 }
                 (Ty::Map(..), "get", 1) => {
                     self.err(Diagnostic::error("tsp/map-get", span, "`m.get(k)` may be undefined, which P can't represent")
@@ -4987,22 +4902,21 @@ impl<'m, 'a> FnCx<'m, 'a> {
             let key = self.expr(arg_expr(&c.arguments[1])?, Some(k))?;
             let fb = self.expr(arg_expr(&c.arguments[2])?, Some(v))?;
             let t = self.tmp((**v).clone());
-            self.push(format!("if ({} in {}) {{", key.code, coll.code));
-            self.indent += 1;
-            self.push(format!("{t} = {}[{}];", coll.code, key.code));
-            self.indent -= 1;
-            self.push("} else {".into());
-            self.indent += 1;
-            self.push(format!("{t} = {};", fb.code));
-            self.indent -= 1;
-            self.push("}".into());
-            return Some(PE::new(t, (**v).clone()));
+            let at = |kind| Stmt {
+                span: self.cur,
+                kind,
+            };
+            let found = Expr::Index(coll.e.clone().boxed(), key.e.clone().boxed());
+            let then = vec![at(StmtKind::Assign(local(&t), found))];
+            let els = vec![at(StmtKind::Assign(local(&t), fb.e))];
+            self.push_if(Expr::In(key.e.boxed(), coll.e.boxed()), then, Some(els));
+            return Some(PE::new(local(&t), (**v).clone()));
         }
         let t = self.tmp(coll.ty.clone());
-        self.push(format!("{t} = {};", coll.code));
-        let stmt = self.collection_update(f, &t, &coll.ty.clone(), c, span)?;
+        self.push(StmtKind::Assign(local(&t), coll.e));
+        let stmt = self.collection_update(f, &local(&t), &coll.ty.clone(), c, span)?;
         self.push(stmt);
-        Some(PE::new(t, coll.ty))
+        Some(PE::new(local(&t), coll.ty))
     }
 
     fn object(
@@ -5067,7 +4981,7 @@ impl<'m, 'a> FnCx<'m, 'a> {
             };
             let bf = bf.clone();
             let t = self.tmp(b.ty.clone());
-            self.push(format!("{t} = {};", b.code));
+            self.push(StmtKind::Assign(local(&t), b.e));
             for (k, e, fspan) in given {
                 let Some((_, ft)) = bf.iter().find(|(n, _)| *n == k) else {
                     self.err(Diagnostic::error(
@@ -5079,9 +4993,9 @@ impl<'m, 'a> FnCx<'m, 'a> {
                 };
                 let pe = self.expr(e, Some(ft))?;
                 self.check_fits(&pe, ft, e.span().into());
-                self.push(format!("{t}.{k} = {};", pe.code));
+                self.push(StmtKind::Assign(Expr::Field(local(&t).boxed(), k), pe.e));
             }
-            return Some(PE::new(t, b.ty));
+            return Some(PE::new(local(&t), b.ty));
         }
         let mut out = Vec::new();
         let mut tys = Vec::new();
@@ -5107,7 +5021,7 @@ impl<'m, 'a> FnCx<'m, 'a> {
                 };
                 let pe = self.expr(e, Some(t))?;
                 self.check_fits(&pe, t, e.span().into());
-                out.push(format!("{n} = {}", pe.code));
+                out.push((n.clone(), pe.e));
                 tys.push((n.clone(), t.clone()));
             }
         } else {
@@ -5120,7 +5034,7 @@ impl<'m, 'a> FnCx<'m, 'a> {
                     );
                     return None;
                 }
-                out.push(format!("{k} = {}", pe.code));
+                out.push((k.clone(), pe.e));
                 tys.push((k.clone(), pe.ty));
             }
         }
@@ -5132,12 +5046,7 @@ impl<'m, 'a> FnCx<'m, 'a> {
             ));
             return None;
         }
-        let code = if out.len() == 1 {
-            format!("({},)", out[0])
-        } else {
-            format!("({})", out.join(", "))
-        };
-        Some(PE::new(code, Ty::Tuple(tys)))
+        Some(PE::new(Expr::Tuple(out), Ty::Tuple(tys)))
     }
 
     fn array(&mut self, a: &'a ArrayExpression<'a>, want: Option<&Ty>, span: TsSpan) -> Option<PE> {
@@ -5166,10 +5075,10 @@ impl<'m, 'a> FnCx<'m, 'a> {
                 return None;
             };
             let ty = Ty::Seq(Box::new(el));
-            return Some(PE::new(format!("default({})", ty.p()), ty));
+            return Some(PE::new(Expr::Default(ty.clone()), ty));
         }
         let mut elem = elem;
-        let mut items: Vec<(bool, String)> = Vec::new();
+        let mut items: Vec<(bool, Expr)> = Vec::new();
         for el in &a.elements {
             match el {
                 ArrayExpressionElement::SpreadElement(s) => {
@@ -5184,7 +5093,7 @@ impl<'m, 'a> FnCx<'m, 'a> {
                         return None;
                     };
                     elem.get_or_insert((**t).clone());
-                    items.push((true, pe.code));
+                    items.push((true, pe.e));
                 }
                 ArrayExpressionElement::Elision(e) => {
                     self.err(Diagnostic::error(
@@ -5202,26 +5111,29 @@ impl<'m, 'a> FnCx<'m, 'a> {
                     } else {
                         elem = Some(pe.ty.clone());
                     }
-                    items.push((false, pe.code));
+                    items.push((false, pe.e));
                 }
             }
         }
         let ty = Ty::Seq(Box::new(elem.expect("non-empty")));
         let t = self.tmp(ty.clone());
-        self.push(format!("{t} = default({});", ty.p()));
-        for (spread, code) in items {
+        self.push(StmtKind::Assign(local(&t), Expr::Default(ty.clone())));
+        let append = |v: Expr| {
+            StmtKind::Insert(local(&t), Expr::Size(local(&t).boxed()), v)
+        };
+        for (spread, e) in items {
             if spread {
                 let x = self.local("x", ty.element().expect("seq"));
-                self.push(format!("foreach ({x} in {code}) {{"));
-                self.indent += 1;
-                self.push(format!("{t} += (sizeof({t}), {x});"));
-                self.indent -= 1;
-                self.push("}".into());
+                let body = vec![Stmt {
+                    span: self.cur,
+                    kind: append(local(&x)),
+                }];
+                self.push(StmtKind::Foreach(x, e, body));
             } else {
-                self.push(format!("{t} += (sizeof({t}), {code});"));
+                self.push(append(e));
             }
         }
-        Some(PE::new(t, ty))
+        Some(PE::new(local(&t), ty))
     }
 
     fn binary(&mut self, b: &'a BinaryExpression<'a>, span: TsSpan) -> Option<PE> {
@@ -5255,11 +5167,11 @@ impl<'m, 'a> FnCx<'m, 'a> {
                 return None;
             }
             let pop = if matches!(op, B::StrictEquality | B::Equality) {
-                "=="
+                BinOp::Eq
             } else {
-                "!="
+                BinOp::Ne
             };
-            return Some(PE::new(format!("{} {pop} {}", l.code, r.code), Ty::Bool));
+            return Some(PE::new(Expr::Binary(pop, l.e.boxed(), r.e.boxed()), Ty::Bool));
         }
         let l = self.expr(&b.left, None)?;
         let r = self.expr(&b.right, Some(&l.ty))?;
@@ -5267,20 +5179,17 @@ impl<'m, 'a> FnCx<'m, 'a> {
         let (pop, ty) = match op {
             B::Addition if l.ty == Ty::Str || r.ty == Ty::Str => {
                 let (a, b) = (self.show(l), self.show(r));
-                return Some(PE::new(
-                    format!("format(\"{{0}}{{1}}\", {a}, {b})"),
-                    Ty::Str,
-                ));
+                return Some(PE::new(Expr::Format("{0}{1}".into(), vec![a, b]), Ty::Str));
             }
-            B::Addition => ("+", l.ty.clone()),
-            B::Subtraction => ("-", l.ty.clone()),
-            B::Multiplication => ("*", l.ty.clone()),
-            B::Division => ("/", l.ty.clone()),
-            B::Remainder => ("%", l.ty.clone()),
-            B::LessThan => ("<", Ty::Bool),
-            B::LessEqualThan => ("<=", Ty::Bool),
-            B::GreaterThan => (">", Ty::Bool),
-            B::GreaterEqualThan => (">=", Ty::Bool),
+            B::Addition => (BinOp::Add, l.ty.clone()),
+            B::Subtraction => (BinOp::Sub, l.ty.clone()),
+            B::Multiplication => (BinOp::Mul, l.ty.clone()),
+            B::Division => (BinOp::Div, l.ty.clone()),
+            B::Remainder => (BinOp::Rem, l.ty.clone()),
+            B::LessThan => (BinOp::Lt, Ty::Bool),
+            B::LessEqualThan => (BinOp::Le, Ty::Bool),
+            B::GreaterThan => (BinOp::Gt, Ty::Bool),
+            B::GreaterEqualThan => (BinOp::Ge, Ty::Bool),
             B::In => {
                 self.err(
                     Diagnostic::error("tsp/operator", span, "the `in` operator isn't supported")
@@ -5306,13 +5215,14 @@ impl<'m, 'a> FnCx<'m, 'a> {
                 "tsp/operator",
                 span,
                 format!(
-                    "`{pop}` needs two numbers of the same type, found {} and {}",
+                    "`{}` needs two numbers of the same type, found {} and {}",
+                    pop.text(),
                     l.ty.ts(),
                     r.ty.ts()
                 ),
             ));
             return None;
         }
-        Some(PE::new(format!("{} {pop} {}", l.code, r.code), ty))
+        Some(PE::new(Expr::Binary(pop, l.e.boxed(), r.e.boxed()), ty))
     }
 }

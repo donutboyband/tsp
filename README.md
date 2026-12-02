@@ -138,8 +138,11 @@ What the ports had to change, and why:
   collection helpers). `tsc` infers state names, var types and event payloads, so a typo in
   any of them is a type error.
 - `crates/tsp-compiler/src/`
-  - `lower.rs`: collect declarations → lower handlers → emit P plus a line map. It is a
-    whitelist: anything it can't lower is rejected with a located error.
+  - `lower.rs`: collect declarations → lower handlers to IR → emit P plus a line map. It
+    is a whitelist: anything it can't lower is rejected with a located error.
+  - `ir.rs`: the typed program a model lowers to (machines, states, handlers, statements,
+    expressions, each statement with its TS span), independent of P. `p.rs` prints it as
+    P. The IR is also exposed as `Lowered::program`, for other backends.
   - `subset.rs`: the rejection messages (what, why, and what to write instead).
   - `check.rs`: snappea `sema::compile` + parallel `Checker::explore`/`finish`, with results
     remapped to TS.
