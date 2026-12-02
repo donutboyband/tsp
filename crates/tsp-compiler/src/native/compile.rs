@@ -1,10 +1,12 @@
 //! Compiles resolved code to closures, once per check, so running a statement calls
 //! code built for it instead of matching on its syntax each time.
 //!
-//! Expressions become `Ex` closures that produce a value. Expressions that name a stored
-//! value (a local, a var, or a field or element of one) also get a reader (`Rd`), which
-//! returns a reference without copying, for comparisons, sizes, membership and the next
-//! step of a path. Statements become `St` closures that return how control continues.
+//! Expressions become `Ex` closures that produce a value. Operands (`Opnd`) that are
+//! constants or name a stored value (a local, a var, or a field or element of one) are
+//! read inline instead, by reference without copying where that is enough (comparisons,
+//! sizes, membership, the next step of a path), and boolean expressions in conditions
+//! compile to `Cd` closures that return a `bool`. Ints take plain `i64` paths before
+//! the general ones. Statements become `St` closures that return how control continues.
 //! The machinery around them (queues, transitions, specs, scheduling) stays in `run`.
 
 use std::rc::Rc;
@@ -18,13 +20,14 @@ use crate::ir::BinOp;
 type Sp = Option<TsSpan>;
 type Frame = Vec<Value>;
 
+/// Compiled code producing an `O`.
+pub(super) type Fx<O> = Box<dyn Fn(&mut Runtime<'_>, Actor, &mut Frame) -> R<O>>;
 /// An expression: its value.
-pub(super) type Ex = Box<dyn Fn(&mut Runtime<'_>, Actor, &mut Frame) -> R<Value>>;
-/// A stored value an expression names, by reference; `None` if it isn't there (the `Ex`
-/// then reports why).
-type Rd = Rc<dyn for<'v, 'c> Fn(&'v Runtime<'c>, Actor, &'v [Value]) -> Option<&'v Value>>;
+pub(super) type Ex = Fx<Value>;
+/// A condition: whether it holds.
+type Cd = Fx<bool>;
 /// A statement: how control continues after it.
-pub(super) type St = Box<dyn Fn(&mut Runtime<'_>, Actor, &mut Frame) -> R<Flow>>;
+pub(super) type St = Fx<Flow>;
 
 /// A body's compiled statements.
 #[derive(Default)]
@@ -45,13 +48,6 @@ where
     F: Fn(&mut Runtime<'_>, Actor, &mut Frame) -> R<Value> + 'static,
 {
     Box::new(f)
-}
-
-fn rd<F>(f: F) -> Rd
-where
-    F: for<'v, 'c> Fn(&'v Runtime<'c>, Actor, &'v [Value]) -> Option<&'v Value> + 'static,
-{
-    Rc::new(f)
 }
 
 fn st<F>(f: F) -> St
@@ -89,43 +85,194 @@ pub fn compile(code: &mut Code) {
     }
 }
 
-// ---- expressions ---------------------------------------------------------------------
+// ---- operands ------------------------------------------------------------------------
 
-/// A reader for `e`, if it names a stored value.
-fn reader(e: &E) -> Option<Rd> {
+/// A stored value, read without a closure call: a local, a var, a tuple field of either,
+/// or a field or element of another stored value.
+enum Base {
+    Local(usize),
+    Var(usize),
+    LocalField(usize, usize),
+    VarField(usize, usize),
+    Field(Box<Base>, usize),
+    /// A seq element or map value, by a constant or stored key.
+    Index(Box<Base>, Box<Leaf>),
+}
+
+impl Base {
+    /// The value, by reference; `None` if it isn't there (the operand's closure then
+    /// reports why).
+    #[inline(always)]
+    fn peek<'v>(&self, rt: &'v Runtime<'_>, a: Actor, f: &'v [Value]) -> Option<&'v Value> {
+        match *self {
+            Base::Local(i) => f.get(i),
+            Base::Var(i) => rt.vars_ref(a)?.get(i),
+            Base::LocalField(i, j) => field(f.get(i)?, j),
+            Base::VarField(i, j) => field(rt.vars_ref(a)?.get(i)?, j),
+            _ => self.deep(rt, a, f),
+        }
+    }
+
+    #[inline(never)]
+    fn deep<'v>(&self, rt: &'v Runtime<'_>, a: Actor, f: &'v [Value]) -> Option<&'v Value> {
+        match self {
+            Base::Field(x, j) => field(x.peek(rt, a, f)?, *j),
+            Base::Index(x, k) => lookup(x.peek(rt, a, f)?, k.peek(rt, a, f)?),
+            _ => self.peek(rt, a, f),
+        }
+    }
+}
+
+#[inline(always)]
+fn field(v: &Value, j: usize) -> Option<&Value> {
+    match v {
+        Value::Tuple(t) => t.get(j),
+        _ => None,
+    }
+}
+
+/// `e` as a stored value, if it names one.
+fn base(e: &E) -> Option<Base> {
     Some(match e {
-        E::Local(i) => {
-            let i = *i as usize;
-            rd(move |_, _, f| f.get(i))
-        }
-        E::Var(i) => {
-            let i = *i as usize;
-            rd(move |rt, a, _| rt.vars_ref(a)?.get(i))
-        }
-        E::Field(x, i) => {
-            let x = reader(x)?;
-            let i = *i as usize;
-            rd(move |rt, a, f| match x(rt, a, f)? {
-                Value::Tuple(t) => t.get(i),
-                _ => None,
-            })
+        E::Local(i) => Base::Local(*i as usize),
+        E::Var(i) => Base::Var(*i as usize),
+        E::Field(x, j) => {
+            let j = *j as usize;
+            match &**x {
+                E::Local(i) => Base::LocalField(*i as usize, j),
+                E::Var(i) => Base::VarField(*i as usize, j),
+                x => Base::Field(Box::new(base(x)?), j),
+            }
         }
         E::Index(x, k, _) => {
-            let x = reader(x)?;
-            match &**k {
-                E::Const(k) => {
-                    let k = k.clone();
-                    rd(move |rt, a, f| lookup(x(rt, a, f)?, &k))
-                }
-                k => {
-                    let k = reader(k)?;
-                    rd(move |rt, a, f| lookup(x(rt, a, f)?, k(rt, a, f)?))
-                }
-            }
+            let x = base(x)?;
+            let k = match leaf(k)? {
+                Leaf::Size(_) => return None,
+                k => k,
+            };
+            Base::Index(Box::new(x), Box::new(k))
         }
         _ => return None,
     })
 }
+
+/// An operand read inline: a constant, a stored value, or the size of one.
+enum Leaf {
+    Const(Value),
+    Base(Base),
+    Size(Base),
+}
+
+fn leaf(e: &E) -> Option<Leaf> {
+    match e {
+        E::Const(v) => Some(Leaf::Const(v.clone())),
+        E::Size(x) => base(x).map(Leaf::Size),
+        e => base(e).map(Leaf::Base),
+    }
+}
+
+impl Leaf {
+    #[inline(always)]
+    fn peek<'s>(&'s self, rt: &'s Runtime<'_>, a: Actor, f: &'s [Value]) -> Option<&'s Value> {
+        match self {
+            Leaf::Const(v) => Some(v),
+            Leaf::Base(b) => b.peek(rt, a, f),
+            Leaf::Size(_) => None,
+        }
+    }
+
+    #[inline(always)]
+    fn int(&self, rt: &Runtime<'_>, a: Actor, f: &[Value]) -> Option<i64> {
+        match self {
+            Leaf::Const(Value::Int(i)) => Some(*i),
+            Leaf::Const(_) => None,
+            Leaf::Base(b) => match b.peek(rt, a, f)? {
+                Value::Int(i) => Some(*i),
+                _ => None,
+            },
+            Leaf::Size(b) => Some(size(b.peek(rt, a, f)?)),
+        }
+    }
+}
+
+/// An operand: read inline when it is a `Leaf`, else (or if the read fails, to report
+/// why) by its closure.
+struct Opnd {
+    leaf: Option<Leaf>,
+    slow: Ex,
+}
+
+fn opnd(e: &E, sp: Sp) -> Opnd {
+    Opnd {
+        leaf: leaf(e),
+        slow: expr(e, sp),
+    }
+}
+
+fn opnds(es: &[E], sp: Sp) -> Vec<Opnd> {
+    es.iter().map(|e| opnd(e, sp)).collect()
+}
+
+fn opt(e: &Option<E>, sp: Sp) -> Option<Opnd> {
+    e.as_ref().map(|e| opnd(e, sp))
+}
+
+impl Opnd {
+    /// The value by reference, if it is stored or constant and there.
+    #[inline(always)]
+    fn peek<'s>(&'s self, rt: &'s Runtime<'_>, a: Actor, f: &'s [Value]) -> Option<&'s Value> {
+        self.leaf.as_ref()?.peek(rt, a, f)
+    }
+
+    /// The value if it is an int that can be read inline.
+    #[inline(always)]
+    fn int(&self, rt: &Runtime<'_>, a: Actor, f: &[Value]) -> Option<i64> {
+        self.leaf.as_ref()?.int(rt, a, f)
+    }
+
+    /// The value.
+    #[inline(always)]
+    fn get(&self, rt: &mut Runtime<'_>, a: Actor, f: &mut Frame) -> R<Value> {
+        match &self.leaf {
+            Some(Leaf::Const(v)) => return Ok(v.clone()),
+            Some(Leaf::Base(b)) => {
+                if let Some(v) = b.peek(rt, a, f) {
+                    return Ok(v.clone());
+                }
+            }
+            Some(Leaf::Size(b)) => {
+                if let Some(v) = b.peek(rt, a, f) {
+                    return Ok(Value::Int(size(v)));
+                }
+            }
+            None => {}
+        }
+        (self.slow)(rt, a, f)
+    }
+}
+
+/// `k` applied to `l` and `r`, evaluated in order, by reference where they allow.
+#[inline(always)]
+fn with2<T>(
+    l: &Opnd,
+    r: &Opnd,
+    rt: &mut Runtime<'_>,
+    a: Actor,
+    f: &mut Frame,
+    k: impl Fn(&Value, &Value) -> T,
+) -> R<T> {
+    if let (Some(x), Some(y)) = (l.peek(rt, a, f), r.peek(rt, a, f)) {
+        return Ok(k(x, y));
+    }
+    let x = l.get(rt, a, f)?;
+    if let Some(y) = r.peek(rt, a, f) {
+        return Ok(k(&x, y));
+    }
+    let y = r.get(rt, a, f)?;
+    Ok(k(&x, &y))
+}
+
+// ---- expressions ---------------------------------------------------------------------
 
 fn lookup<'v>(c: &'v Value, k: &Value) -> Option<&'v Value> {
     match (c, k) {
@@ -135,21 +282,23 @@ fn lookup<'v>(c: &'v Value, k: &Value) -> Option<&'v Value> {
     }
 }
 
-fn exprs(es: &[E], sp: Sp) -> Vec<Ex> {
-    es.iter().map(|e| expr(e, sp)).collect()
-}
-
-fn opt(e: &Option<E>, sp: Sp) -> Option<Ex> {
-    e.as_ref().map(|e| expr(e, sp))
+fn size(v: &Value) -> i64 {
+    (match v {
+        Value::Seq(s) => s.len(),
+        Value::Set(s) => s.len(),
+        Value::Map(m) => m.len(),
+        Value::Str(s) => s.chars().count(),
+        _ => 0,
+    }) as i64
 }
 
 /// `e` as a closure; `sp` locates its errors (the statement it is in).
 fn expr(e: &E, sp: Sp) -> Ex {
     // A stored value: read it in place, else evaluate step by step for the error.
-    if let (E::Field(..) | E::Index(..), Some(r)) = (e, reader(e)) {
+    if let (E::Field(..) | E::Index(..), Some(b)) = (e, base(e)) {
         let slow = slow(e, sp);
         return ex(move |rt, a, f| {
-            if let Some(v) = r(rt, a, f) {
+            if let Some(v) = b.peek(rt, a, f) {
                 return Ok(v.clone());
             }
             slow(rt, a, f)
@@ -180,9 +329,9 @@ fn slow(e: &E, sp: Sp) -> Ex {
         }),
         E::Nondet => ex(|rt, _, _| Ok(Value::Bool(rt.choose_bool()))),
         E::Choose(x) => {
-            let x = expr(x, sp);
+            let x = opnd(x, sp);
             ex(move |rt, a, f| {
-                let v = x(rt, a, f)?;
+                let v = x.get(rt, a, f)?;
                 rt.choose_from(a, v, sp)
             })
         }
@@ -195,10 +344,10 @@ fn slow(e: &E, sp: Sp) -> Ex {
             })
         }
         E::Index(x, k, _) => {
-            let (x, k) = (expr(x, sp), expr(k, sp));
+            let (x, k) = (expr(x, sp), opnd(k, sp));
             ex(move |rt, a, f| {
                 let c = x(rt, a, f)?;
-                let k = k(rt, a, f)?;
+                let k = k.get(rt, a, f)?;
                 match lookup(&c, &k) {
                     Some(v) => Ok(v.clone()),
                     None => Err(rt.index_error(a, &c, &k, sp)),
@@ -206,98 +355,52 @@ fn slow(e: &E, sp: Sp) -> Ex {
             })
         }
         E::Tuple(es) => {
-            let es = exprs(es, sp);
+            let es = opnds(es, sp);
             ex(move |rt, a, f| {
                 let mut vs = Vec::with_capacity(es.len());
                 for x in &es {
-                    vs.push(x(rt, a, f)?);
+                    vs.push(x.get(rt, a, f)?);
                 }
                 Ok(Value::Tuple(Rc::new(vs)))
             })
         }
-        E::Not(x) => {
-            let x = expr(x, sp);
-            ex(move |rt, a, f| Ok(Value::Bool(!x(rt, a, f)?.as_bool())))
-        }
+        E::Not(_) | E::In(..) => boolean(e, sp, Value::Bool),
         E::Neg(x) => {
-            let x = expr(x, sp);
-            ex(move |rt, a, f| match x(rt, a, f)? {
+            let x = opnd(x, sp);
+            ex(move |rt, a, f| match x.get(rt, a, f)? {
                 Value::Int(i) => Ok(Value::Int(i.wrapping_neg())),
                 Value::Float(v) => Ok(Value::Float(-v)),
                 _ => Err(rt.error(a, sp, "negating a non-number")),
             })
         }
-        E::Bin(op, l, r) => binary(*op, l, r, sp),
-        E::In(x, c) => {
-            fn has(x: &Value, c: &Value) -> bool {
-                match c {
-                    Value::Seq(s) => s.contains(x),
-                    Value::Set(s) => s.contains(x),
-                    Value::Map(m) => m.contains_key(x),
-                    _ => false,
-                }
-            }
-            let (xr, cr) = (reader(x), reader(c));
-            let (x, c) = (expr(x, sp), expr(c, sp));
-            match (xr, cr) {
-                (Some(xr), Some(cr)) => ex(move |rt, a, f| {
-                    if let (Some(xv), Some(cv)) = (xr(rt, a, f), cr(rt, a, f)) {
-                        return Ok(Value::Bool(has(xv, cv)));
-                    }
-                    let xv = x(rt, a, f)?;
-                    let cv = c(rt, a, f)?;
-                    Ok(Value::Bool(has(&xv, &cv)))
-                }),
-                (None, Some(cr)) => ex(move |rt, a, f| {
-                    let xv = x(rt, a, f)?;
-                    if let Some(cv) = cr(rt, a, f) {
-                        return Ok(Value::Bool(has(&xv, cv)));
-                    }
-                    let cv = c(rt, a, f)?;
-                    Ok(Value::Bool(has(&xv, &cv)))
-                }),
-                _ => ex(move |rt, a, f| {
-                    let xv = x(rt, a, f)?;
-                    let cv = c(rt, a, f)?;
-                    Ok(Value::Bool(has(&xv, &cv)))
-                }),
-            }
+        E::Bin(op, ..) if is_bool(*op) => boolean(e, sp, Value::Bool),
+        E::Bin(op, l, r) => {
+            let op = *op;
+            let (l, r) = (opnd(l, sp), opnd(r, sp));
+            ex(move |rt, a, f| arith(op, &l, &r, rt, a, f, sp))
         }
         E::Size(x) => {
-            fn size(v: &Value) -> Value {
-                Value::Int(match v {
-                    Value::Seq(s) => s.len(),
-                    Value::Set(s) => s.len(),
-                    Value::Map(m) => m.len(),
-                    Value::Str(s) => s.chars().count(),
-                    _ => 0,
-                } as i64)
-            }
-            let xr = reader(x);
-            let x = expr(x, sp);
-            match xr {
-                Some(xr) => ex(move |rt, a, f| {
-                    if let Some(v) = xr(rt, a, f) {
-                        return Ok(size(v));
-                    }
-                    Ok(size(&x(rt, a, f)?))
-                }),
-                None => ex(move |rt, a, f| Ok(size(&x(rt, a, f)?))),
-            }
+            let x = opnd(x, sp);
+            ex(move |rt, a, f| {
+                if let Some(v) = x.peek(rt, a, f) {
+                    return Ok(Value::Int(size(v)));
+                }
+                Ok(Value::Int(size(&x.get(rt, a, f)?)))
+            })
         }
         E::Keys(x) => {
-            let x = expr(x, sp);
+            let x = opnd(x, sp);
             ex(move |rt, a, f| {
-                Ok(match x(rt, a, f)? {
+                Ok(match x.get(rt, a, f)? {
                     Value::Map(m) => Value::Seq(Rc::new(m.keys().cloned().collect())),
                     _ => Value::Seq(Rc::default()),
                 })
             })
         }
         E::Values(x) => {
-            let x = expr(x, sp);
+            let x = opnd(x, sp);
             ex(move |rt, a, f| {
-                Ok(match x(rt, a, f)? {
+                Ok(match x.get(rt, a, f)? {
                     Value::Map(m) => Value::Seq(Rc::new(m.values().cloned().collect())),
                     _ => Value::Seq(Rc::default()),
                 })
@@ -305,20 +408,20 @@ fn slow(e: &E, sp: Sp) -> Ex {
         }
         E::Format(pieces, args) => {
             let pieces: Rc<[Piece]> = pieces.clone();
-            let args = exprs(args, sp);
+            let args = opnds(args, sp);
             ex(move |rt, a, f| {
                 let mut vs = Vec::with_capacity(args.len());
                 for x in &args {
-                    vs.push(x(rt, a, f)?);
+                    vs.push(x.get(rt, a, f)?);
                 }
                 Ok(rt.format(&pieces, &vs))
             })
         }
         E::EnumName(en, x) => {
             let en = *en as usize;
-            let x = expr(x, sp);
+            let x = opnd(x, sp);
             ex(move |rt, a, f| {
-                Ok(match x(rt, a, f)? {
+                Ok(match x.get(rt, a, f)? {
                     Value::Enum(_, i) => Value::Str(
                         rt.code.enums[en]
                             .1
@@ -333,7 +436,7 @@ fn slow(e: &E, sp: Sp) -> Ex {
         }
         E::CallHelper(i, args) => {
             let i = *i as usize;
-            let args = exprs(args, sp);
+            let args = opnds(args, sp);
             ex(move |rt, a, f| {
                 let Some((decl, _)) = rt.state_of(a) else {
                     return Err(rt.error(a, sp, "a ctx helper outside a machine"));
@@ -351,7 +454,7 @@ fn slow(e: &E, sp: Sp) -> Ex {
         }
         E::CallFun(i, args) => {
             let i = *i as usize;
-            let args = exprs(args, sp);
+            let args = opnds(args, sp);
             ex(move |rt, a, f| {
                 let code = rt.code;
                 call(rt, a, f, &code.funs[i].body, &args, Actor::Pure)
@@ -359,10 +462,10 @@ fn slow(e: &E, sp: Sp) -> Ex {
         }
         E::New(decl, init) => {
             let decl = *decl;
-            let init = init.as_ref().map(|x| expr(x, sp));
+            let init = init.as_ref().map(|x| opnd(x, sp));
             ex(move |rt, a, f| {
                 let payload = match &init {
-                    Some(x) => x(rt, a, f)?,
+                    Some(x) => x.get(rt, a, f)?,
                     None => Value::Null,
                 };
                 Ok(rt.create(decl, payload, a))
@@ -378,12 +481,12 @@ fn call(
     a: Actor,
     f: &mut Frame,
     body: &Body,
-    args: &[Ex],
+    args: &[Opnd],
     callee: Actor,
 ) -> R<Value> {
     let mut frame = rt.frame(body);
     for (i, x) in args.iter().enumerate() {
-        frame[i] = x(rt, a, f)?;
+        frame[i] = x.get(rt, a, f)?;
     }
     match rt.run_body(callee, body, &mut frame)? {
         Flow::Return(v) => {
@@ -397,7 +500,20 @@ fn call(
     }
 }
 
-fn compare(op: BinOp, l: &Value, r: &Value) -> bool {
+fn is_cmp(op: BinOp) -> bool {
+    matches!(
+        op,
+        BinOp::Eq | BinOp::Ne | BinOp::Lt | BinOp::Le | BinOp::Gt | BinOp::Ge
+    )
+}
+
+/// Whether `op` produces a bool.
+fn is_bool(op: BinOp) -> bool {
+    is_cmp(op) || matches!(op, BinOp::And | BinOp::Or)
+}
+
+#[inline(always)]
+fn icmp(op: BinOp, l: i64, r: i64) -> bool {
     match op {
         BinOp::Eq => l == r,
         BinOp::Ne => l != r,
@@ -408,80 +524,116 @@ fn compare(op: BinOp, l: &Value, r: &Value) -> bool {
     }
 }
 
-fn binary(op: BinOp, l: &E, r: &E, sp: Sp) -> Ex {
-    let is_cmp = matches!(
-        op,
-        BinOp::Eq | BinOp::Ne | BinOp::Lt | BinOp::Le | BinOp::Gt | BinOp::Ge
-    );
-    if is_cmp {
-        // Compare stored values in place.
-        let (lr, rr) = (reader(l), reader(r));
-        let (lc, rc) = (
-            matches!(l, E::Const(_)).then(|| l),
-            matches!(r, E::Const(_)).then(|| r),
-        );
-        let (le, re) = (expr(l, sp), expr(r, sp));
-        match (lr, rr, lc, rc) {
-            (Some(lr), Some(rr), ..) => {
-                return ex(move |rt, a, f| {
-                    if let (Some(x), Some(y)) = (lr(rt, a, f), rr(rt, a, f)) {
-                        return Ok(Value::Bool(compare(op, x, y)));
-                    }
-                    let (x, y) = (le(rt, a, f)?, re(rt, a, f)?);
-                    Ok(Value::Bool(compare(op, &x, &y)))
-                })
-            }
-            (Some(lr), None, _, Some(E::Const(k))) => {
-                let k = k.clone();
-                return ex(move |rt, a, f| {
-                    if let Some(x) = lr(rt, a, f) {
-                        return Ok(Value::Bool(compare(op, x, &k)));
-                    }
-                    let x = le(rt, a, f)?;
-                    Ok(Value::Bool(compare(op, &x, &k)))
-                });
-            }
-            (None, Some(rr), Some(E::Const(k)), _) => {
-                let k = k.clone();
-                return ex(move |rt, a, f| {
-                    if let Some(y) = rr(rt, a, f) {
-                        return Ok(Value::Bool(compare(op, &k, y)));
-                    }
-                    let y = re(rt, a, f)?;
-                    Ok(Value::Bool(compare(op, &k, &y)))
-                });
-            }
-            _ => {
-                return ex(move |rt, a, f| {
-                    let (x, y) = (le(rt, a, f)?, re(rt, a, f)?);
-                    Ok(Value::Bool(compare(op, &x, &y)))
-                })
-            }
+#[inline(always)]
+fn compare(op: BinOp, l: &Value, r: &Value) -> bool {
+    if let (Value::Int(x), Value::Int(y)) = (l, r) {
+        return icmp(op, *x, *y);
+    }
+    match op {
+        BinOp::Eq => l == r,
+        BinOp::Ne => l != r,
+        BinOp::Lt => l < r,
+        BinOp::Le => l <= r,
+        BinOp::Gt => l > r,
+        _ => l >= r,
+    }
+}
+
+/// `op` on two ints, as `rt.binary` computes it; `None` where it doesn't apply (not
+/// arithmetic, or division by zero, which `rt.binary` reports).
+#[inline(always)]
+fn int_op(op: BinOp, x: i64, y: i64) -> Option<i64> {
+    Some(match op {
+        BinOp::Add => x.wrapping_add(y),
+        BinOp::Sub => x.wrapping_sub(y),
+        BinOp::Mul => x.wrapping_mul(y),
+        BinOp::Div if y != 0 => x.wrapping_div(y),
+        BinOp::Rem if y != 0 => x.wrapping_rem(y),
+        _ => return None,
+    })
+}
+
+/// Arithmetic `op` on `l` and `r`.
+#[inline(always)]
+fn arith(
+    op: BinOp,
+    l: &Opnd,
+    r: &Opnd,
+    rt: &mut Runtime<'_>,
+    a: Actor,
+    f: &mut Frame,
+    sp: Sp,
+) -> R<Value> {
+    if let (Some(x), Some(y)) = (l.int(rt, a, f), r.int(rt, a, f)) {
+        if let Some(z) = int_op(op, x, y) {
+            return Ok(Value::Int(z));
         }
     }
-    let (l, r) = (expr(l, sp), expr(r, sp));
-    match op {
-        BinOp::And => ex(move |rt, a, f| {
-            if !l(rt, a, f)?.as_bool() {
-                return Ok(Value::Bool(false));
-            }
-            r(rt, a, f)
-        }),
-        BinOp::Or => ex(move |rt, a, f| {
-            if l(rt, a, f)?.as_bool() {
-                return Ok(Value::Bool(true));
-            }
-            r(rt, a, f)
-        }),
-        _ => ex(move |rt, a, f| {
-            let x = l(rt, a, f)?;
-            let y = r(rt, a, f)?;
-            match (op, &x, &y) {
-                (BinOp::Add, Value::Int(x), Value::Int(y)) => Ok(Value::Int(x.wrapping_add(*y))),
-                (BinOp::Sub, Value::Int(x), Value::Int(y)) => Ok(Value::Int(x.wrapping_sub(*y))),
-                _ => rt.binary(op, x, y, a, sp),
-            }
-        }),
+    let x = l.get(rt, a, f)?;
+    let y = r.get(rt, a, f)?;
+    if let (Value::Int(i), Value::Int(j)) = (&x, &y) {
+        if let Some(z) = int_op(op, *i, *j) {
+            return Ok(Value::Int(z));
+        }
+    }
+    rt.binary(op, x, y, a, sp)
+}
+
+fn has(x: &Value, c: &Value) -> bool {
+    match c {
+        Value::Seq(s) => s.contains(x),
+        Value::Set(s) => s.contains(x),
+        Value::Map(m) => m.contains_key(x),
+        _ => false,
+    }
+}
+
+/// A condition: `e` as a bool.
+fn cond(e: &E, sp: Sp) -> Cd {
+    boolean(e, sp, |b| b)
+}
+
+/// `e`, a boolean expression, as a closure producing `out` of its truth, so conditions
+/// get a `bool` and values a `Value::Bool` from the same code.
+fn boolean<O: 'static, C>(e: &E, sp: Sp, out: C) -> Fx<O>
+where
+    C: Fn(bool) -> O + Copy + 'static,
+{
+    match e {
+        E::Const(Value::Bool(b)) => {
+            let b = *b;
+            Box::new(move |_, _, _| Ok(out(b)))
+        }
+        E::Not(x) => {
+            let x = cond(x, sp);
+            Box::new(move |rt, a, f| Ok(out(!x(rt, a, f)?)))
+        }
+        E::Bin(BinOp::And, l, r) => {
+            let (l, r) = (cond(l, sp), cond(r, sp));
+            Box::new(move |rt, a, f| Ok(out(l(rt, a, f)? && r(rt, a, f)?)))
+        }
+        E::Bin(BinOp::Or, l, r) => {
+            let (l, r) = (cond(l, sp), cond(r, sp));
+            Box::new(move |rt, a, f| Ok(out(l(rt, a, f)? || r(rt, a, f)?)))
+        }
+        E::Bin(op, l, r) if is_cmp(*op) => {
+            let op = *op;
+            let (l, r) = (opnd(l, sp), opnd(r, sp));
+            Box::new(move |rt, a, f| Ok(out(with2(&l, &r, rt, a, f, |x, y| compare(op, x, y))?)))
+        }
+        E::In(x, c) => {
+            let (x, c) = (opnd(x, sp), opnd(c, sp));
+            Box::new(move |rt, a, f| Ok(out(with2(&x, &c, rt, a, f, has)?)))
+        }
+        e => {
+            let x = opnd(e, sp);
+            Box::new(move |rt, a, f| {
+                if let Some(v) = x.peek(rt, a, f) {
+                    return Ok(out(v.as_bool()));
+                }
+                Ok(out(x.get(rt, a, f)?.as_bool()))
+            })
+        }
     }
 }
 
@@ -507,8 +659,8 @@ fn block(ss: &[S]) -> St {
 /// One step of a compiled assignment path.
 enum Step {
     Field(Ix),
-    Seq(Ex),
-    Map(Ex),
+    Seq(Opnd),
+    Map(Opnd),
 }
 
 /// A place: its root (a local if `true`, else a var) and the steps from it.
@@ -537,7 +689,7 @@ fn path(p: &Place, sp: Sp) -> Path {
         }
         Place::Index(x, k, map) => {
             let mut p = path(x, sp);
-            let k = expr(k, sp);
+            let k = opnd(k, sp);
             p.steps.push(if *map { Step::Map(k) } else { Step::Seq(k) });
             p
         }
@@ -558,8 +710,8 @@ fn update(
     for s in &p.steps {
         steps.push(match s {
             Step::Field(i) => PathStep::Field(*i),
-            Step::Seq(k) => PathStep::Seq(k(rt, a, f)?),
-            Step::Map(k) => PathStep::Map(k(rt, a, f)?),
+            Step::Seq(k) => PathStep::Seq(k.get(rt, a, f)?),
+            Step::Map(k) => PathStep::Map(k.get(rt, a, f)?),
         });
     }
     rt.update_at(a, f, p.local, p.root, steps, sp, insert, op)
@@ -568,27 +720,12 @@ fn update(
 fn stmt(s: &S) -> St {
     let sp = s.span;
     match &s.kind {
-        K::Assign(Place::Local(i), e) => {
-            let i = *i as usize;
-            let e = expr(e, sp);
-            st(move |rt, a, f| {
-                f[i] = e(rt, a, f)?;
-                Ok(Flow::Next)
-            })
-        }
-        K::Assign(Place::Var(i), e) => {
-            let i = *i as usize;
-            let e = expr(e, sp);
-            st(move |rt, a, f| {
-                let v = e(rt, a, f)?;
-                rt.vars(a)[i] = v;
-                Ok(Flow::Next)
-            })
-        }
+        K::Assign(Place::Local(i), e) => assign(true, *i as usize, e, sp),
+        K::Assign(Place::Var(i), e) => assign(false, *i as usize, e, sp),
         K::Assign(p, e) => {
-            let (p, e) = (path(p, sp), expr(e, sp));
+            let (p, e) = (path(p, sp), opnd(e, sp));
             st(move |rt, a, f| {
-                let v = e(rt, a, f)?;
+                let v = e.get(rt, a, f)?;
                 update(rt, a, f, &p, sp, true, |slot| {
                     *slot = v;
                     Ok(())
@@ -597,10 +734,10 @@ fn stmt(s: &S) -> St {
             })
         }
         K::Insert(p, i, e) => {
-            let (p, i, e) = (path(p, sp), expr(i, sp), expr(e, sp));
+            let (p, i, e) = (path(p, sp), opnd(i, sp), opnd(e, sp));
             st(move |rt, a, f| {
-                let i = i(rt, a, f)?;
-                let v = e(rt, a, f)?;
+                let i = i.get(rt, a, f)?;
+                let v = e.get(rt, a, f)?;
                 update(rt, a, f, &p, sp, false, |slot| match (slot, i) {
                     (Value::Seq(s), Value::Int(i)) if i >= 0 && i as usize <= s.len() => {
                         Rc::make_mut(s).insert(i as usize, v);
@@ -615,9 +752,9 @@ fn stmt(s: &S) -> St {
             })
         }
         K::Add(p, e) => {
-            let (p, e) = (path(p, sp), expr(e, sp));
+            let (p, e) = (path(p, sp), opnd(e, sp));
             st(move |rt, a, f| {
-                let v = e(rt, a, f)?;
+                let v = e.get(rt, a, f)?;
                 update(rt, a, f, &p, sp, false, |slot| match slot {
                     Value::Set(s) => {
                         Rc::make_mut(s).insert(v);
@@ -629,9 +766,9 @@ fn stmt(s: &S) -> St {
             })
         }
         K::Remove(p, e) => {
-            let (p, e) = (path(p, sp), expr(e, sp));
+            let (p, e) = (path(p, sp), opnd(e, sp));
             st(move |rt, a, f| {
-                let k = e(rt, a, f)?;
+                let k = e.get(rt, a, f)?;
                 update(rt, a, f, &p, sp, false, |slot| match (slot, k) {
                     (Value::Map(m), k) => {
                         Rc::make_mut(m).remove(&k);
@@ -654,21 +791,37 @@ fn stmt(s: &S) -> St {
             })
         }
         K::If(arms, els) => {
-            let arms: Vec<(Ex, St)> = arms.iter().map(|(c, b)| (expr(c, sp), block(b))).collect();
-            let els = block(els);
+            let els = (!els.is_empty()).then(|| block(els));
+            let mut arms: Vec<(Cd, St)> =
+                arms.iter().map(|(c, b)| (cond(c, sp), block(b))).collect();
+            if arms.len() == 1 {
+                let (c, b) = arms.pop().expect("one arm");
+                return st(move |rt, a, f| {
+                    if c(rt, a, f)? {
+                        return b(rt, a, f);
+                    }
+                    match &els {
+                        Some(els) => els(rt, a, f),
+                        None => Ok(Flow::Next),
+                    }
+                });
+            }
             st(move |rt, a, f| {
                 for (c, b) in &arms {
-                    if c(rt, a, f)?.as_bool() {
+                    if c(rt, a, f)? {
                         return b(rt, a, f);
                     }
                 }
-                els(rt, a, f)
+                match &els {
+                    Some(els) => els(rt, a, f),
+                    None => Ok(Flow::Next),
+                }
             })
         }
         K::While(c, b) => {
-            let (c, b) = (expr(c, sp), block(b));
+            let (c, b) = (cond(c, sp), block(b));
             st(move |rt, a, f| {
-                while c(rt, a, f)?.as_bool() {
+                while c(rt, a, f)? {
                     match b(rt, a, f)? {
                         Flow::Break => break,
                         Flow::Next | Flow::Continue => {}
@@ -679,9 +832,9 @@ fn stmt(s: &S) -> St {
             })
         }
         K::BreakUnless(c) => {
-            let c = expr(c, sp);
+            let c = cond(c, sp);
             st(move |rt, a, f| {
-                Ok(if c(rt, a, f)?.as_bool() {
+                Ok(if c(rt, a, f)? {
                     Flow::Next
                 } else {
                     Flow::Break
@@ -690,23 +843,18 @@ fn stmt(s: &S) -> St {
         }
         K::Foreach(i, c, b) => {
             let i = *i as usize;
-            let (c, b) = (expr(c, sp), block(b));
-            st(move |rt, a, f| {
-                let items: Rc<Vec<Value>> = match c(rt, a, f)? {
-                    Value::Seq(s) => s,
-                    Value::Set(s) => Rc::new(s.iter().cloned().collect()),
-                    Value::Map(m) => Rc::new(m.keys().cloned().collect()),
-                    _ => Rc::default(),
-                };
-                for x in items.iter() {
-                    f[i] = x.clone();
-                    match b(rt, a, f)? {
-                        Flow::Break => break,
-                        Flow::Next | Flow::Continue => {}
-                        other => return Ok(other),
-                    }
-                }
-                Ok(Flow::Next)
+            // `keys(m)` iterates the map's keys without collecting them into a seq.
+            let (c, keys) = match c {
+                E::Keys(m) => (opnd(m, sp), true),
+                c => (opnd(c, sp), false),
+            };
+            let b = block(b);
+            st(move |rt, a, f| match c.get(rt, a, f)? {
+                Value::Map(m) => each(m.keys(), i, &b, rt, a, f),
+                _ if keys => Ok(Flow::Next),
+                Value::Seq(s) => each(s.iter(), i, &b, rt, a, f),
+                Value::Set(s) => each(s.iter(), i, &b, rt, a, f),
+                _ => Ok(Flow::Next),
             })
         }
         K::Break => st(|_, _, _| Ok(Flow::Break)),
@@ -715,17 +863,17 @@ fn stmt(s: &S) -> St {
             let e = opt(e, sp);
             st(move |rt, a, f| {
                 Ok(Flow::Return(match &e {
-                    Some(e) => e(rt, a, f)?,
+                    Some(e) => e.get(rt, a, f)?,
                     None => Value::Null,
                 }))
             })
         }
         K::Send(t, ev, p) => {
-            let (t, ev, p) = (expr(t, sp), *ev, opt(p, sp));
+            let (t, ev, p) = (opnd(t, sp), *ev, opt(p, sp));
             st(move |rt, a, f| {
-                let target = t(rt, a, f)?;
+                let target = t.get(rt, a, f)?;
                 let payload = match &p {
-                    Some(p) => p(rt, a, f)?,
+                    Some(p) => p.get(rt, a, f)?,
                     None => Value::Null,
                 };
                 rt.send(a, target, ev, payload, sp)?;
@@ -736,7 +884,7 @@ fn stmt(s: &S) -> St {
             let (ev, p) = (*ev, opt(p, sp));
             st(move |rt, a, f| {
                 let payload = match &p {
-                    Some(p) => p(rt, a, f)?,
+                    Some(p) => p.get(rt, a, f)?,
                     None => Value::Null,
                 };
                 Ok(rt.raise(a, ev, payload, sp))
@@ -746,7 +894,7 @@ fn stmt(s: &S) -> St {
             let (ev, p) = (*ev, opt(p, sp));
             st(move |rt, a, f| {
                 let payload = match &p {
-                    Some(p) => p(rt, a, f)?,
+                    Some(p) => p.get(rt, a, f)?,
                     None => Value::Null,
                 };
                 rt.announce(a, ev, payload, sp)?;
@@ -759,13 +907,13 @@ fn stmt(s: &S) -> St {
             st(move |_, _, _| Ok(Flow::Leave(Trans::Goto(s))))
         }
         K::Assert(c, m) => {
-            let (c, m) = (expr(c, sp), opt(m, sp));
+            let (c, m) = (cond(c, sp), opt(m, sp));
             st(move |rt, a, f| {
-                if c(rt, a, f)?.as_bool() {
+                if c(rt, a, f)? {
                     return Ok(Flow::Next);
                 }
                 let msg = match &m {
-                    Some(m) => Some(m(rt, a, f)?),
+                    Some(m) => Some(m.get(rt, a, f)?),
                     None => None,
                 };
                 Err(rt.assert_failed(a, msg, sp))
@@ -779,4 +927,88 @@ fn stmt(s: &S) -> St {
             })
         }
     }
+}
+
+/// Runs `b` with each of `items` in slot `i`.
+fn each<'x>(
+    items: impl Iterator<Item = &'x Value>,
+    i: usize,
+    b: &St,
+    rt: &mut Runtime<'_>,
+    a: Actor,
+    f: &mut Frame,
+) -> R<Flow> {
+    for x in items {
+        f[i] = x.clone();
+        match b(rt, a, f)? {
+            Flow::Break => break,
+            Flow::Next | Flow::Continue => {}
+            other => return Ok(other),
+        }
+    }
+    Ok(Flow::Next)
+}
+
+/// The slot `local[i] = ...` (`var[i]` if not `local`) writes.
+#[inline(always)]
+fn slot<'f>(
+    rt: &'f mut Runtime<'_>,
+    a: Actor,
+    f: &'f mut Frame,
+    local: bool,
+    i: usize,
+) -> &'f mut Value {
+    if local {
+        &mut f[i]
+    } else {
+        &mut rt.vars(a)[i]
+    }
+}
+
+/// `local[i] = e` (`var[i] = e` if not `local`). `x = x +/- k` with `k` an int constant
+/// updates an int in place; other arithmetic runs without an `Ex` call.
+fn assign(local: bool, i: usize, e: &E, sp: Sp) -> St {
+    if let E::Bin(op @ (BinOp::Add | BinOp::Sub), x, k) = e {
+        let same = match &**x {
+            E::Local(j) => local && *j as usize == i,
+            E::Var(j) => !local && *j as usize == i,
+            _ => false,
+        };
+        if let (true, E::Const(Value::Int(k))) = (same, &**k) {
+            let (op, k) = (*op, *k);
+            let d = if op == BinOp::Sub {
+                k.wrapping_neg()
+            } else {
+                k
+            };
+            return st(move |rt, a, f| {
+                let v = slot(rt, a, f, local, i);
+                if let Value::Int(x) = v {
+                    *x = x.wrapping_add(d);
+                    return Ok(Flow::Next);
+                }
+                let x = v.clone();
+                let v = rt.binary(op, x, Value::Int(k), a, sp)?;
+                *slot(rt, a, f, local, i) = v;
+                Ok(Flow::Next)
+            });
+        }
+    }
+    if let E::Bin(op, l, r) = e {
+        if !is_bool(*op) {
+            let op = *op;
+            let (l, r) = (opnd(l, sp), opnd(r, sp));
+            return st(move |rt, a, f| {
+                let v = arith(op, &l, &r, rt, a, f, sp)?;
+                *slot(rt, a, f, local, i) = v;
+                Ok(Flow::Next)
+            });
+        }
+    }
+    let e = opnd(e, sp);
+    st(move |rt, a, f| {
+        let v = e.get(rt, a, f)?;
+        *slot(rt, a, f, local, i) = v;
+        Ok(Flow::Next)
+    })
 }
