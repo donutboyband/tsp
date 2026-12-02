@@ -51,6 +51,7 @@ export const Values = machine(E)({
     a: 1,
     b: 2,
     nn: 0,
+    mm: new Map<number, ReadonlyMap<number, number>>() as ReadonlyMap<number, ReadonlyMap<number, number>>,
     // Same name as a member of Level: the var must not shadow the enum member in P.
     High: 5,
   },
@@ -120,6 +121,27 @@ export const Values = machine(E)({
         ctx.assert(ctx.vars.n === 1 && ctx.vars.nn === 5, "nn is read by n, though n is a prefix of it");
         ctx.update({ seen: add(ctx.vars.seen, 2), a: 10, b: ctx.vars.a });
         ctx.assert(ctx.vars.seen.size === 2 && ctx.vars.a === 10 && ctx.vars.b === 2, "in place, direct and staged fields together");
+
+        // Nested updates of a map of maps are in place; an alias keeps the old value.
+        const none: ReadonlyMap<number, number> = new Map();
+        ctx.update({ mm: put(ctx.vars.mm, 1, put(getOr(ctx.vars.mm, 1, none), 10, 100)) });
+        const mm0 = ctx.vars.mm;
+        ctx.update({ mm: put(ctx.vars.mm, 1, put(getOr(ctx.vars.mm, 1, none), 11, 110)) });
+        ctx.update({ mm: put(ctx.vars.mm, 2, remove(getOr(ctx.vars.mm, 2, none), 3)) });
+        ctx.assert(ctx.vars.mm.size === 2 && ctx.vars.mm.get(1)!.size === 2 && ctx.vars.mm.get(2)!.size === 0, "nested put and remove");
+        ctx.assert(mm0.get(1)!.size === 1 && !mm0.has(2), "alias keeps the map from before");
+        // A value that reads the map sees it before the inner map is inserted.
+        ctx.update({ mm: put(ctx.vars.mm, 3, put(getOr(ctx.vars.mm, 3, none), 0, ctx.vars.mm.size)) });
+        ctx.assert(ctx.vars.mm.get(3)!.get(0)! === 2, "value reads the outer map from before");
+        let local = ctx.vars.mm;
+        local = put(local, 1, put(getOr(local, 1, none), 10, -1));
+        local = put(local, 4, put(getOr(local, 4, none), 0, local.size));
+        ctx.assert(local.get(1)!.get(10)! === -1 && local.get(4)!.get(0)! === 3, "nested update of a local");
+        ctx.assert(ctx.vars.mm.get(1)!.get(10)! === 100, "the var is untouched by the local's update");
+        let sets: ReadonlyMap<number, ReadonlySet<number>> = new Map();
+        sets = put(sets, clamp(9, 0, 5), add(getOr(sets, clamp(9, 0, 5), new Set()), 1));
+        sets = put(sets, 5, add(getOr(sets, 5, new Set()), 2));
+        ctx.assert(sets.size === 1 && sets.get(5)!.size === 2, "a key with a call takes the copying path, same result");
 
         // Loops, block scoping, shadowing and early exits.
         let i = 0;

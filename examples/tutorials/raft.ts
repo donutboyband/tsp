@@ -597,8 +597,13 @@ function leaderCommits(ctx: ServerCtx) {
     ctx.announce("ePutResp", { client: e.client, transId: e.transId, key: e.key, value: e.value });
     const resp: RaftPutResp = { sender: ctx.self, client: e.client, transId: e.transId, key: e.key };
     ctx.send(e.client, "eRaftPutResponse", resp);
-    const inner = put(getOr(ctx.vars.clientPutRequestCache, e.client, emptyCache), e.transId, resp);
-    ctx.update({ clientPutRequestCache: put(ctx.vars.clientPutRequestCache, e.client, inner) });
+    ctx.update({
+      clientPutRequestCache: put(
+        ctx.vars.clientPutRequestCache,
+        e.client,
+        put(getOr(ctx.vars.clientPutRequestCache, e.client, emptyCache), e.transId, resp),
+      ),
+    });
   }
 }
 
@@ -932,8 +937,13 @@ export const Server = machine(E)<ServerVars, ServerState>({
             value: res.value,
           });
           const empty: ReadonlyMap<number, RaftGetResp> = new Map();
-          const inner = put(getOr(ctx.vars.clientGetRequestCache, payload.client, empty), payload.transId, resp);
-          ctx.update({ clientGetRequestCache: put(ctx.vars.clientGetRequestCache, payload.client, inner) });
+          ctx.update({
+            clientGetRequestCache: put(
+              ctx.vars.clientGetRequestCache,
+              payload.client,
+              put(getOr(ctx.vars.clientGetRequestCache, payload.client, empty), payload.transId, resp),
+            ),
+          });
         },
         eClientPutRequest: (ctx, payload) => {
           if (checkClientRequestCache(ctx, payload.client, payload.transId)) {
@@ -1513,17 +1523,27 @@ export const SafetySynchronization = spec(E)<SyncVars, "Listening">({
         eClientGetRequest: (ctx, payload) => {
           seeRequest(ctx, payload.client, payload.sender, payload.transId);
           const none: ReadonlyMap<number, number> = new Map();
-          const inner = put(getOr(ctx.vars.getRequestMap, payload.client, none), payload.transId, payload.key);
-          ctx.update({ getRequestMap: put(ctx.vars.getRequestMap, payload.client, inner) });
+          ctx.update({
+            getRequestMap: put(
+              ctx.vars.getRequestMap,
+              payload.client,
+              put(getOr(ctx.vars.getRequestMap, payload.client, none), payload.transId, payload.key),
+            ),
+          });
         },
         eClientPutRequest: (ctx, payload) => {
           seeRequest(ctx, payload.client, payload.sender, payload.transId);
           const none: ReadonlyMap<number, { key: number; value: number }> = new Map();
-          const inner = put(getOr(ctx.vars.putRequestMap, payload.client, none), payload.transId, {
-            key: payload.key,
-            value: payload.value,
+          ctx.update({
+            putRequestMap: put(
+              ctx.vars.putRequestMap,
+              payload.client,
+              put(getOr(ctx.vars.putRequestMap, payload.client, none), payload.transId, {
+                key: payload.key,
+                value: payload.value,
+              }),
+            ),
           });
-          ctx.update({ putRequestMap: put(ctx.vars.putRequestMap, payload.client, inner) });
         },
         eRaftGetResponse: (ctx, payload) => {
           checkResponseValid(ctx, payload.client, payload.sender, payload.transId);

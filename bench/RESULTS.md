@@ -1,6 +1,6 @@
 # M4 benchmark: tsp Raft against hand-written P
 
-**Result:** checking the tsp port of P's Raft tutorial costs **1.04× per step** of checking the
+**Result:** checking the tsp port of P's Raft tutorial costs **1.01× per step** of checking the
 hand-written P. The two explore identical schedules (the same number of steps per schedule
 in every test, with the same seed), and they find the same bug on every seed, with no
 significant difference in how quickly they find it. Lowering and compiling take about 6 ms,
@@ -46,18 +46,20 @@ over seeds. A step is a scheduling point of a fair schedule.
 
 | Test | Model | ms | µs / schedule | steps / schedule | ns / step |
 |---|---|---|---|---|---|
-| oneClientOneServerReliable | tsp | 120 | 60 | 140 | 430 |
-| | P | 117 | 59 | 140 | 419 |
-| threeClientsOneServerReliable | tsp | 337 | 168 | 410 | 411 |
-| | P | 320 | 160 | 410 | 391 |
-| oneClientThreeServersReliable | tsp | 656 | 328 | 630 | 521 |
-| | P | 633 | 317 | 630 | 503 |
-| twoClientsThreeServersReliable | tsp | 1,451 | 726 | 1,454 | 499 |
-| | P | 1,392 | 696 | 1,454 | 479 |
-| oneClientFiveServersReliable | tsp | 2,155 | 1,078 | 1,679 | 644 |
-| | P | 2,098 | 1,049 | 1,679 | 626 |
+| oneClientOneServerReliable | tsp | 119 | 60 | 140 | 426 |
+| | P | 118 | 59 | 140 | 422 |
+| threeClientsOneServerReliable | tsp | 330 | 165 | 410 | 402 |
+| | P | 325 | 163 | 410 | 397 |
+| oneClientThreeServersReliable | tsp | 645 | 322 | 630 | 512 |
+| | P | 641 | 321 | 630 | 510 |
+| twoClientsThreeServersReliable | tsp | 1,422 | 711 | 1,454 | 489 |
+| | P | 1,411 | 705 | 1,454 | 485 |
+| oneClientFiveServersReliable | tsp | 2,151 | 1,076 | 1,679 | 638 |
+| | P | 2,139 | 1,069 | 1,679 | 635 |
 
-**tsp / P: 1.04× per schedule and per step** (median over tests; the range is 1.02–1.05×).
+**tsp / P: 1.01× per schedule and per step** (median over tests; the range is 1.00–1.01×,
+the same in a repeat run). The bug-finding, driver and CLI sections below were measured
+before the nested-update lowering, at 1.04×.
 Steps per schedule match exactly, so the port makes the same nondeterministic choices in
 the same order as upstream, and the difference is only the cost of executing each step.
 
@@ -122,7 +124,7 @@ against snappea on the same generated P, p ≥ 0.72). A first run with 10 seeds 
 slower in two tests; with 20 seeds that went away. The options tsp leaves off
 (`activity_coverage`, `snappea_reports`) only change reporting, not the search.
 
-## What closed the gap: 1.22× → 1.04×
+## What closed the gap: 1.22× → 1.01×
 
 The first measurement was 1.22× per step. Profiling with `sample` showed the tsp side
 cloning hash tables and vectors that the hand-written P mutates in place. The cause was
@@ -135,6 +137,7 @@ deep copies of collections, not the interpreter.
 | Port: SafetyLogMatching checks each pair of servers once, as upstream does | 1.15× |
 | Lowering: in-place updates of locals and of multi-field `ctx.update` | 1.08× |
 | Port: update `ctx.vars.x` directly instead of through a local alias | 1.04× |
+| Lowering: nested map updates in place; the port writes its request caches inline | 1.01× |
 
 - **Lowering, `x = append(x, v)` on a local**: lowered to `tmp = x; tmp += …; x = tmp`. While
   `x` still shares the value, mutating `tmp` copies all of it, so building a list in a loop
@@ -149,12 +152,16 @@ deep copies of collections, not the interpreter.
   `put(ctx.vars.lastSeenLogs, …)` with no alias alive is in place. A follower rebuilt its
   whole log in a local copy on every heartbeat; it now edits `ctx.vars.logs` as upstream
   edits `logs`.
+- **Lowering, nested updates**: `put(m, k, put(getOr(m, k, d), k2, v))` built the inner
+  map in a temp while `m` still held it, so each update copied the inner map. It's now
+  `if (!(k in m)) { m[k] = d; } m[k][k2] = v;`, as P writes it (likewise for `add`,
+  `remove` and `append` inside). When `k` or `d` contains a call, or another argument
+  reads `m`, it keeps the copying form, since the rewrite evaluates `k` twice and inserts
+  `d` before the inner arguments run. Raft's client request caches use this; they had
+  built the inner map through a `const inner` alias, which still copies.
 - **Site markers** cost about 1%, so they stay.
 
 ## Not covered
 
 - Other models. The other four tutorials are small enough that checking takes
   milliseconds, so the ratio would be dominated by noise.
-- Nested map updates (`put(m, k, put(getOr(m, k, d), k2, v))`) still copy the inner map,
-  where P writes `m[k][k2] = v`. In Raft they run once per client request, not once per
-  step.

@@ -3830,12 +3830,103 @@ impl<'m, 'a> FnCx<'m, 'a> {
             return false;
         }
         let span: TsSpan = c.span.into();
-        let Some(stmt) = self.collection_update(f, &v.pname, &v.ty, c, span) else {
+        let name = v.name.clone();
+        let same = |this: &Self, e: &Expression| {
+            this.ctx_path(e).is_some_and(|p| p == ["vars".to_string(), name.clone()])
+        };
+        let touches = |this: &Self, e: &Expression| this.may_touch_var(e, &name);
+        let stmt = match self.nested_update(f, &v.pname, &v.ty, c, span, &same, &touches) {
+            Some(stmt) => stmt,
+            None => self.collection_update(f, &v.pname, &v.ty, c, span),
+        };
+        let Some(stmt) = stmt else {
             return true;
         };
         self.cur = Some(span);
         self.push(stmt);
         true
+    }
+
+    /// `put(m, k, put(getOr(m, k, d), k2, v))` (or `add`, `remove`, `append` inside), stored
+    /// back into `m`: an update of the inner collection in place,
+    /// `if (!(k in m)) { m[k] = d; } m[k][k2] = v;`. Building the inner value as an
+    /// expression would copy it, since `m` still holds it. `None` when `c` isn't of that
+    /// shape or the rewrite could change what it computes: `k` and `d` must be free of
+    /// calls (they're evaluated twice, and `d` only when `k` is missing), and nothing but the
+    /// two `m`s may touch `m` (they'd see `d` inserted early). Otherwise `Some` of the last
+    /// statement, with the insertion already pushed (`Some(None)` after an error).
+    #[allow(clippy::too_many_arguments)]
+    fn nested_update(
+        &mut self,
+        f: &str,
+        target: &str,
+        ty: &Ty,
+        c: &'a CallExpression<'a>,
+        span: TsSpan,
+        same: &dyn Fn(&Self, &Expression) -> bool,
+        touches: &dyn Fn(&Self, &Expression) -> bool,
+    ) -> Option<Option<String>> {
+        if f != "put" || c.arguments.len() != 3 {
+            return None;
+        }
+        let Ty::Map(kt, vt) = ty else {
+            return None;
+        };
+        let key = arg_expr(&c.arguments[1])?;
+        let Expression::CallExpression(ic) = strip_parens(arg_expr(&c.arguments[2])?) else {
+            return None;
+        };
+        let g @ ("put" | "add" | "remove" | "append") = callee_ident(ic)? else {
+            return None;
+        };
+        if self.m.func(g).is_some() || self.m.func("getOr").is_some() {
+            return None;
+        }
+        let Expression::CallExpression(gc) = strip_parens(ic.arguments.first().and_then(arg_expr)?)
+        else {
+            return None;
+        };
+        if callee_ident(gc) != Some("getOr") || gc.arguments.len() != 3 {
+            return None;
+        }
+        let (gm, gk, gd) = (
+            arg_expr(&gc.arguments[0])?,
+            arg_expr(&gc.arguments[1])?,
+            arg_expr(&gc.arguments[2])?,
+        );
+        let text = |e: &Expression| {
+            let sp = e.span();
+            self.m.src.get(sp.start as usize..sp.end as usize).map(str::trim)
+        };
+        let pure = |e: &Expression| {
+            text(e).is_some_and(|t| {
+                let t = t.replace("new Map()", "").replace("new Set()", "");
+                !t.contains(['(', '=']) && !t.contains("++") && !t.contains("--")
+            }) && !touches(self, e)
+        };
+        if !same(self, gm) || text(gk).is_none() || text(gk) != text(key) || !pure(key) || !pure(gd)
+        {
+            return None;
+        }
+        if ic.arguments.iter().skip(1).filter_map(arg_expr).any(|e| touches(self, e)) {
+            return None;
+        }
+        let kk = self.expr(key, Some(kt));
+        let dd = self.expr(gd, Some(vt));
+        let (Some(kk), Some(dd)) = (kk, dd) else {
+            return Some(None);
+        };
+        let slot = format!("{target}[{}]", kk.code);
+        let Some(stmt) = self.collection_update(g, &slot, vt, ic, ic.span.into()) else {
+            return Some(None);
+        };
+        self.cur = Some(span);
+        self.push(format!("if (!({} in {target})) {{", kk.code));
+        self.indent += 1;
+        self.push(format!("{slot} = {};", dd.code));
+        self.indent -= 1;
+        self.push("}".into());
+        Some(Some(stmt))
     }
 
     /// `x = put(x, k, v)` (or `add`, `remove`, `append`) on a local `x`: `Some(stmt)` with the
@@ -3857,7 +3948,26 @@ impl<'m, 'a> FnCx<'m, 'a> {
             return None;
         }
         let span: TsSpan = c.span.into();
-        Some(self.collection_update(f, &b.code.clone(), &b.ty.clone(), c, span))
+        let (code, ty) = (b.code.clone(), b.ty.clone());
+        let local = name.to_string();
+        let same = |this: &Self, e: &Expression| {
+            ident_name(e).and_then(|n| this.lookup(n)).map(|x| &x.code) == Some(&code)
+        };
+        // Syntactic: any mention of the local's name counts.
+        let touches = |this: &Self, e: &Expression| {
+            let sp = e.span();
+            this.m.src.get(sp.start as usize..sp.end as usize).is_none_or(|t| {
+                t.match_indices(local.as_str()).any(|(i, _)| {
+                    let is_id = |c: char| c.is_alphanumeric() || c == '_' || c == '$';
+                    !t[..i].chars().next_back().is_some_and(|c| is_id(c) || c == '.')
+                        && !t[i + local.len()..].chars().next().is_some_and(is_id)
+                })
+            })
+        };
+        if let Some(stmt) = self.nested_update(f, &code, &ty, c, span, &same, &touches) {
+            return Some(stmt);
+        }
+        Some(self.collection_update(f, &code, &ty, c, span))
     }
 
     /// The P statement that applies `put`/`add`/`remove`/`append` to the variable `target`.

@@ -19,7 +19,7 @@ model.ts ─► oxc ─► subset check + lowering ─► P source + line map �
 | **M1** core subset | Done, including named handlers. Four self-checking semantics models exercise every construct (see Tests). 25 invalid models check the rejections. |
 | **M2** spans + output | Done: bug location, every trace step (sends and announces at the exact call that ran, handled events at their `on:` handler, state entries at the state), enum values printed by name, no generated-P location in any output, `--json` schema v1, exit codes 0/1/2/3. |
 | **M3** tutorials | Done: ClientServer, TwoPhaseCommit, EspressoMachine, FailureDetector and Raft are ported (`examples/tutorials/`) and give upstream's results, including with upstream's injected faults. |
-| **M4** liveness/perf | Liveness works: a run that ends in a hot state and a run that stays hot forever are both reported (`tests/liveness/`). `--workers N` runs parallel exploration. Benchmarked against hand-written P ([`bench/RESULTS.md`](bench/RESULTS.md)): checking the Raft port costs 1.04× per step, over identical schedules; both find the same bug on every seed, equally fast. End to end with 10 workers, `tsp check` matches `snappea check` in throughput and time to the first bug. |
+| **M4** liveness/perf | Liveness works: a run that ends in a hot state and a run that stays hot forever are both reported (`tests/liveness/`). `--workers N` runs parallel exploration. Benchmarked against hand-written P ([`bench/RESULTS.md`](bench/RESULTS.md)): checking the Raft port costs 1.01× per step, over identical schedules; both find the same bug on every seed, equally fast. End to end with 10 workers, `tsp check` matches `snappea check` in throughput and time to the first bug. |
 | **M5** npm | Not started. |
 
 ## Use
@@ -186,7 +186,11 @@ without a location. CI runs it on the repo and the TypeScript lib files.
 - **Value semantics**: model data is immutable. `ctx.vars` is readonly; changes go through
   `ctx.update({...})`, a spread, or `put`/`add`/`remove`/`append` (which return new values).
   `ctx.update({ m: put(ctx.vars.m, k, v) })` lowers to the in-place `m[k] = v;`, and so
-  does `x = append(x, v)` (or `put`, `add`, `remove`) on a local. A multi-field `update`
+  does `x = append(x, v)` (or `put`, `add`, `remove`) on a local. A nested update,
+  `put(m, k, put(getOr(m, k, d), k2, v))`, lowers to
+  `if (!(k in m)) { m[k] = d; } m[k][k2] = v;` when `k` and `d` have no calls and the
+  inner arguments don't read `m`; write it inline, since building the inner value in a
+  `const` first copies it. A multi-field `update`
   evaluates every value before assigning, so swaps work: a field that another value in
   the update reads (directly, or by passing the ctx to a helper) goes through a temp, and
   the rest are assigned in turn. Updates are visible immediately to later reads in the
@@ -194,7 +198,7 @@ without a location. CI runs it on the repo and the TypeScript lib files.
 - **Performance tip: don't alias a var you update.** After `const seen = ctx.vars.m`,
   `ctx.update({ m: put(ctx.vars.m, k, v) })` copies the whole map, because P values are
   copy-on-write and `seen` still holds it. Read `ctx.vars.m` directly in code that updates
-  `m`. This, and the in-place lowering above, took the Raft port from 1.22× to 1.04× the
+  `m`. This, and the in-place lowering above, took the Raft port from 1.22× to 1.01× the
   cost of hand-written P (`bench/RESULTS.md`).
 - **Var initializers and `ctx.new` fields** run in a hidden start state `TspInit`, which
   `goto`s the declared initial state. That way re-entering the initial state doesn't reset
@@ -225,9 +229,9 @@ without a location. CI runs it on the repo and the TypeScript lib files.
 
 1. Optional objects (`T | null` for non-machine `T`), P's `any` and `event` values, and
    locals declared without a value.
-2. Nested map updates (`put(m, k, put(getOr(m, k, d), k2, v))`) copy the inner map, where
-   P writes `m[k][k2] = v`. A warning for a var aliased by a local while it is updated
-   in place would catch the copies described in the performance tip.
+2. A warning for a var aliased by a local while it is updated in place would catch the
+   copies described in the performance tip, including an inner map built in a `const`
+   before a nested update.
 3. Report "proved" when the auto strategy's exhaustive search finishes, as `snappea check`
    does, instead of "no bugs in N schedules".
 4. Ask Stephen Crowe about the stability of `sema::compile`, `Checker::explore`/`finish`,
