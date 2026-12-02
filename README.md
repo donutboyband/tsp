@@ -17,8 +17,8 @@ model.ts ─► oxc ─► subset check + lowering ─► P source + line map �
 |---|---|
 | **M0** spike | Done. Hand-written P (`spikes/kyc.p`) and the TS port (`examples/kyc/kyc.ts`) both run through snappea. Deleting `"VerifyResult"` from `Rejected.ignore` reports `unhandled-event` at the TS `Rejected:` line, and restoring it passes. |
 | **M1** core subset | Done, including named handlers. Four self-checking semantics models exercise every construct (see Tests). 25 invalid models check the rejections. |
-| **M2** spans + output | Done: bug location, every trace step (sends at the exact `ctx.send` call that ran, handled events at their `on:` handler, state entries at the state), enum values printed by name, no generated-P location in any output, `--json` schema v1, exit codes 0/1/2/3. |
-| **M3** tutorials | ClientServer, TwoPhaseCommit, EspressoMachine and FailureDetector are ported (`examples/tutorials/`) and give upstream's results, including with upstream's injected fault. Raft is not ported (see Known gaps). |
+| **M2** spans + output | Done: bug location, every trace step (sends and announces at the exact call that ran, handled events at their `on:` handler, state entries at the state), enum values printed by name, no generated-P location in any output, `--json` schema v1, exit codes 0/1/2/3. |
+| **M3** tutorials | Done: ClientServer, TwoPhaseCommit, EspressoMachine, FailureDetector and Raft are ported (`examples/tutorials/`) and give upstream's results, including with upstream's injected faults. |
 | **M4** liveness/perf | Liveness works: a run that ends in a hot state and a run that stays hot forever are both reported (`tests/liveness/`). `--workers N` runs parallel exploration. No benchmark against hand-written P yet. |
 | **M5** npm | Not started. |
 
@@ -102,7 +102,7 @@ but is neither a state's handler nor called by one is an error.
 
 ## P tutorials (M3)
 
-`examples/tutorials/` ports four of P's tutorials (MIT, attribution and license in each file
+`examples/tutorials/` ports five of P's tutorials (MIT, attribution and license in each file
 and in `LICENSE-P.txt`). Each was checked against upstream's P run through `snappea check`,
 and `tests/tutorials.rs` pins the results:
 
@@ -112,14 +112,19 @@ and `tests/tutorials.rs` pins the results:
 | TwoPhaseCommit | tcSingleClientNoFailure passes. tcMultipleClientsNoFailure fails: "Record read is not same as what was written". tcMultipleClientsWithFailure: Progress liveness bug in `WaitForResponses`. | Same. |
 | EspressoMachine | tcSaneUser and tcCrazyUser pass. Injecting "espresso button skips grinding" makes the spec fail in `Ready` on `eInCoffeeBrewingState`. | Same, with the same injected fault. |
 | FailureDetector | Liveness bug in `NodesShutDownButNotDetected`. | Same. |
+| Raft | The five `*Reliable` tests pass. The three `*Unreliable` tests (leader crashes, spurious election timeouts) fail SafetyLeaderCompleteness: an entry "was committed before but not in the new leader's log", after about 2,000 to 4,000 schedules. | Same, after a similar number of schedules. The test checks the reliable ones with 1,000 schedules each. |
 
 What the ports had to change, and why:
 
 - **`receive`** (a blocking wait inside a handler) becomes a state that handles the awaited
   events and defers the rest, which is what `receive` does.
 - **Functions that send** (`DoGlobalCommit`, `PerformOperationOnCoffeeMaker`,
-  `UnReliableSend`) are ctx helpers. P's generic `fun f(e: event, payload: any)` becomes one
-  helper per event. Shared test setup is a named handler.
+  `UnReliableSend`, Raft's server functions) are ctx helpers. P's generic
+  `fun f(e: event, payload: any)` becomes one helper per event, or a loop at its only call.
+  Shared test setup is a named handler or a helper.
+- **Functions that end in a `goto`** (Raft's `becomeFollower`, `reset`) do their updates as
+  a helper, and the handler does the `goto`. Raft's Timer, which stored an `event` value,
+  sends the one event every user passes it.
 - **Module substitution** (`AbstractBankServer -> BankServer`) becomes a driver per variant.
   Snap Pea requires each test's machines to be closed over what they create, so only the
   `new` differs between drivers.
@@ -207,15 +212,13 @@ without a location. CI runs it on the repo and the TypeScript lib files.
 
 ## Known gaps and next steps
 
-1. **Raft** (M3) isn't ported yet. With ctx helpers it is practical: 19 of its 21 server
-   functions only send, announce or create machines; `becomeFollower` and `reset` end in a
-   `goto` that moves to their callers; `broadcastRequest(e: event, payload: any)` becomes
-   one helper per event. It is about 1,500 lines of P.
-2. Optional objects (`T | null` for non-machine `T`), and P's `any`.
-3. A benchmark against hand-written P (M4).
-4. Report "proved" when the auto strategy's exhaustive search finishes, as `snappea check`
+1. Optional objects (`T | null` for non-machine `T`), P's `any` and `event` values, and
+   locals declared without a value.
+2. A benchmark against hand-written P (M4). The Raft port (about 1,700 lines of TS against
+   about 1,500 of P) is the natural first subject.
+3. Report "proved" when the auto strategy's exhaustive search finishes, as `snappea check`
    does, instead of "no bugs in N schedules".
-5. Ask Stephen Crowe about the stability of `sema::compile`, `Checker::explore`/`finish`,
+4. Ask Stephen Crowe about the stability of `sema::compile`, `Checker::explore`/`finish`,
    `CheckerOptions` and the `.trace.json` detail keys (0.3.x). This crate pins
    `snappea = "=0.3.0"` and oxc `=0.161.0`.
 

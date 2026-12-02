@@ -1,5 +1,6 @@
 //! Runs Snap Pea on lowered P and maps the results back to TS locations.
 
+use std::collections::HashMap;
 use std::time::Instant;
 
 use serde_json::Value;
@@ -429,6 +430,8 @@ fn trace(lowered: &Lowered, json: &str) -> Vec<TraceStep> {
     let mut steps = Vec::new();
     // The exact call named by the site marker just before a send/raise/announce.
     let mut next_site: Option<TsSpan> = None;
+    // Each machine's current state. Announce entries don't carry one.
+    let mut current: HashMap<String, String> = HashMap::new();
     for e in entries {
         let ty = e["type"].as_str().unwrap_or("");
         let d = &e["details"];
@@ -447,16 +450,26 @@ fn trace(lowered: &Lowered, json: &str) -> Vec<TraceStep> {
         } else {
             s("id").or_else(|| s("sender"))
         };
-        let state = s("state").or_else(|| s("endState"));
+        let mut state = s("state").or_else(|| s("endState"));
+        if let (Some(m), Some(st)) = (&machine, &state) {
+            current.insert(m.clone(), st.clone());
+        }
+        if ty == "Announce" {
+            state = machine.as_ref().and_then(|m| current.get(m).cloned());
+        }
         if state.as_deref() == Some(INIT_STATE) {
             continue; // the hidden init state
+        }
+        // A spec's hidden init state leaving for the declared initial state.
+        if ty == "MonitorRaiseEvent" && d["event"].as_str() == Some("GotoStateEvent") {
+            continue;
         }
         let kind = match ty {
             "CreateStateMachine" | "CreateMonitor" => "create",
             "SendEvent" => "send",
             "DequeueEvent" => "dequeue",
             "RaiseEvent" => "raise",
-            "AnnounceEvent" => "announce",
+            "Announce" => "announce",
             "StateTransition" | "MonitorStateTransition"
                 if d["isEntry"].as_bool() == Some(true) =>
             {

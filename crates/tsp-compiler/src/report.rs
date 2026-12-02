@@ -95,6 +95,10 @@ fn payload_text(v: &Value) -> String {
                 .collect();
             format!("{{ {} }}", parts.join(", "))
         }
+        Value::Array(xs) => {
+            let parts: Vec<String> = xs.iter().map(payload_text).collect();
+            format!("[{}]", parts.join(", "))
+        }
         Value::String(s) => s.clone(),
         other => other.to_string(),
     }
@@ -164,6 +168,15 @@ pub fn human(file: &str, index: &LineIndex, r: &CheckReport, color: bool) -> Str
                             .map(|p| format!(" {}", payload_text(p)))
                             .unwrap_or_default(),
                         s.target.as_deref().unwrap_or("?")
+                    ),
+                    "announce" => format!(
+                        "{} announces {}{}",
+                        s.machine.as_deref().unwrap_or("?"),
+                        s.event.as_deref().unwrap_or("?"),
+                        s.payload
+                            .as_ref()
+                            .map(|p| format!(" {}", payload_text(p)))
+                            .unwrap_or_default()
                     ),
                     "dequeue" => format!(
                         "{} handles {} in {}",

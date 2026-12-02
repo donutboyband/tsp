@@ -1,0 +1,4 @@
+invalid/helper_unused.ts:6:10: error[tsp/handler]: `stray` takes a ctx, but no state uses it as a handler and no handler calls it
+6 | function stray(ctx: MachineCtx<typeof E, {}, string>) {
+  |          ^^^^^
+  help: use it in a state (`on: { Ping: onPing }`), call it from a handler (`broadcast(ctx, ...)`), or delete it

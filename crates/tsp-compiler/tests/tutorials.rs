@@ -13,6 +13,11 @@ fn source(name: &str) -> String {
 
 /// Checks test case `test` of `src`, with the default (auto) strategy.
 fn run(name: &str, src: &str, test: &str) -> Status {
+    run_for(name, src, test, 5000)
+}
+
+/// `run` with a schedule budget.
+fn run_for(name: &str, src: &str, test: &str, schedules: usize) -> Status {
     let out = lower(name, src);
     let l = out
         .lowered
@@ -21,7 +26,7 @@ fn run(name: &str, src: &str, test: &str) -> Status {
         &l,
         &CheckOptions {
             test: Some(test.into()),
-            schedules: 5000,
+            schedules,
             workers: 2,
             ..Default::default()
         },
@@ -134,4 +139,64 @@ fn failure_detector() {
     assert_eq!(b.kind, "liveness");
     assert_eq!(b.machine.as_deref(), Some("ReliableFailureDetector"));
     assert_eq!(b.state.as_deref(), Some("NodesShutDownButNotDetected"));
+}
+
+#[test]
+fn raft() {
+    let src = source("raft.ts");
+    for tc in [
+        "oneClientOneServerReliable",
+        "oneClientThreeServersReliable",
+        "oneClientFiveServersReliable",
+        "threeClientsOneServerReliable",
+        "twoClientsThreeServersReliable",
+    ] {
+        let s = run_for("raft.ts", &src, tc, 1000);
+        assert!(
+            matches!(s, Status::Pass),
+            "raft.ts {tc}: expected pass, got {s:?}"
+        );
+    }
+    // With leader crashes and spurious election timeouts, upstream finds a committed entry
+    // missing from a new leader's log after a few thousand schedules. The run stops at the
+    // first bug, so the large budget only matters when one isn't found.
+    for tc in [
+        "oneClientThreeServersUnreliable",
+        "oneClientFiveServersUnreliable",
+        "twoClientsThreeServersUnreliable",
+    ] {
+        let b = match run_for("raft.ts", &src, tc, 100_000) {
+            Status::Bug(b) => b,
+            s => panic!("raft.ts {tc}: expected a bug, got {s:?}"),
+        };
+        assert_eq!(b.kind, "assertion", "{tc}");
+        assert_eq!(
+            b.machine.as_deref(),
+            Some("SafetyLeaderCompleteness"),
+            "{tc}"
+        );
+        assert!(
+            b.message
+                .contains("was committed before but not in the new leader's log"),
+            "{tc}: {}",
+            b.message
+        );
+        // The spec observed the announce in the Leader entry, which the trace locates.
+        let announce = b
+            .trace
+            .iter()
+            .rev()
+            .find(|s| s.kind == "announce")
+            .expect("an announce step");
+        assert_eq!(announce.event.as_deref(), Some("eBecomeLeader"), "{tc}");
+        assert_eq!(announce.state.as_deref(), Some("Leader"), "{tc}");
+        let line = announce.location.as_ref().expect("located").line as usize;
+        assert!(
+            src.lines()
+                .nth(line - 1)
+                .unwrap()
+                .contains("ctx.announce(\"eBecomeLeader\""),
+            "{tc}: announce located at line {line}"
+        );
+    }
 }

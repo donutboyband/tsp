@@ -6,3 +6,8 @@ members = ["crates/tsp-compiler"]
 edition = "2021"
 license = "MIT OR Apache-2.0"
 rust-version = "1.87"
+
+# The model checker (snappea) does the heavy work in tests; optimize dependencies in dev
+# builds. Workspace crates stay at opt-level 0 for fast rebuilds.
+[profile.dev.package."*"]
+opt-level = 3

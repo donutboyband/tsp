@@ -1,0 +1,4 @@
+invalid/helper_call_error.ts:18:15: error[tsp/var]: a local needs an initial value
+18 |           let d: number;
+   |               ^^^^^^^^^
+  help: pick it with a conditional (`const x = c ? a : b`), or start from a default and reassign

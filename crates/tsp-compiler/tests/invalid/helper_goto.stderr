@@ -2,7 +2,3 @@ invalid/helper_goto.ts:9:5: error[tsp/helper]: ctx.goto can't be used in a ctx h
 9 |     ctx.goto("Busy");
   |     ^^^^^^^^^^^^^^^^
   help: return a value and call ctx.goto in the handler
-invalid/helper_goto.ts:18:10: error[tsp/handler]: `stray` takes a ctx, but no state uses it as a handler and no handler calls it
-18 | function stray(ctx: MachineCtx<typeof E, {}, S>) {
-   |          ^^^^^
-  help: use it in a state (`on: { Ping: onPing }`), call it from a handler (`broadcast(ctx, ...)`), or delete it

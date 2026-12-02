@@ -105,7 +105,10 @@ pub fn lower(file: &str, src: &str) -> LowerOutput {
     m.collect(&ret.program);
     if m.diags.borrow().is_empty() {
         m.lower_bodies();
-        m.check_unused_ctx_fns();
+        // A call that failed to lower isn't recorded, so its helper would look unused.
+        if m.diags.borrow().is_empty() {
+            m.check_unused_ctx_fns();
+        }
     }
     let mut diagnostics = m.diags.take();
     // A named handler is lowered once per state that uses it; report each problem once.
@@ -1959,12 +1962,6 @@ impl<'a> Module<'a> {
                 }
             }
         }
-        // Var initializers run last: `ctx.new` calls above decide each machine's init fields.
-        for m in &self.machines {
-            if let Some(b) = self.lower_init(m) {
-                init_bodies.insert(m.name.clone(), b);
-            }
-        }
         // ctx helpers, once per machine that calls them (helpers may call more helpers).
         let mut helper_bodies = HashMap::new();
         loop {
@@ -1981,6 +1978,13 @@ impl<'a> Module<'a> {
             for (mn, hn) in pending {
                 let lowered = self.lower_helper(&mn, &hn);
                 helper_bodies.insert((mn, hn), lowered);
+            }
+        }
+        // Var initializers run last: `ctx.new` calls in handlers and helpers decide each
+        // machine's init fields. (Initializers have no ctx, so they call no helpers.)
+        for m in &self.machines {
+            if let Some(b) = self.lower_init(m) {
+                init_bodies.insert(m.name.clone(), b);
             }
         }
         // Keep a site marker only where one state sends the same event from several places,
@@ -2218,19 +2222,12 @@ impl<'a> Module<'a> {
         }
         let mut param = None;
         if let Some(fields) = fields {
+            // Fields use the vars' P names: a var named like a P keyword is renamed.
             let ty = Ty::Tuple(
                 fields
                     .iter()
-                    .map(|f| {
-                        (
-                            f.clone(),
-                            m.vars
-                                .iter()
-                                .find(|v| v.name == *f)
-                                .map(|v| v.ty.clone())
-                                .unwrap_or(Ty::Int),
-                        )
-                    })
+                    .filter_map(|f| m.vars.iter().find(|v| v.name == *f))
+                    .map(|v| (v.pname.clone(), v.ty.clone()))
                     .collect(),
             );
             cx.cur = Some(m.span);
@@ -2240,7 +2237,7 @@ impl<'a> Module<'a> {
                     .iter()
                     .find(|v| v.name == *f)
                     .expect("checked at ctx.new");
-                cx.push(format!("{} = init.{f};", v.pname));
+                cx.push(format!("{0} = init.{0};", v.pname));
             }
             param = Some(("init".to_string(), ty));
             any = true;
@@ -2996,11 +2993,10 @@ impl<'m, 'a> FnCx<'m, 'a> {
                 None => None,
             };
             let Some(init) = &d.init else {
-                self.err(Diagnostic::error(
-                    "tsp/var",
-                    d.span,
-                    "a local needs an initial value",
-                ));
+                self.err(
+                    Diagnostic::error("tsp/var", d.span, "a local needs an initial value")
+                        .help("pick it with a conditional (`const x = c ? a : b`), or start from a default and reassign"),
+                );
                 self.poisoned.insert(name.to_string());
                 continue;
             };
@@ -3941,7 +3937,7 @@ impl<'m, 'a> FnCx<'m, 'a> {
             let (_, e, _) = given.iter().find(|(k, _, _)| k == f).expect("given");
             let pe = self.expr(e, Some(&v.ty))?;
             self.check_fits(&pe, &v.ty, e.span().into());
-            parts.push(format!("{f} = {}", pe.code));
+            parts.push(format!("{} = {}", v.pname, pe.code));
         }
         let tuple = if parts.len() == 1 {
             format!("({},)", parts[0])

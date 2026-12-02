@@ -14,11 +14,6 @@ function bump(n: number): number {
   return n + 1;
 }
 
-// A ctx helper that no handler uses.
-function stray(ctx: MachineCtx<typeof E, {}, S>) {
-  ctx.assert(true);
-}
-
 export const M = machine(E)<{}, S>({
   initial: "Idle",
   states: {

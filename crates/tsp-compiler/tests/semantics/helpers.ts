@@ -46,6 +46,7 @@ export const Hub = machine(E)<HubVars, HubState>({
       entry: (ctx) => {
         ctx.new(Peer, { hub: ctx.self });
         ctx.new(Peer, { hub: ctx.self });
+        spawnEcho(ctx, 7);
       },
       on: {
         Hello: (ctx, e) => {
@@ -119,4 +120,22 @@ export const SeenCount = spec(E)<CountVars, "Counting">({
   },
 });
 
-export const tcHelpers = test({ main: Hub, machines: [Hub, Peer], assert: [SeenCount] });
+// A machine created only inside a helper: its init fields come from the helper's ctx.new.
+export const Echo = machine(E)({
+  vars: { start: 0, hub: null as MachineId | null },
+  initial: "Up",
+  states: {
+    Up: {
+      entry: (ctx) => {
+        ctx.assert(ctx.vars.start === 7, "init fields set inside a helper reach the machine");
+        ctx.assert(ctx.vars.hub !== null, "every field is passed");
+      },
+    },
+  },
+});
+
+function spawnEcho(ctx: MachineCtx<Ev, {}, string>, start: number): MachineId {
+  return ctx.new(Echo, { start, hub: ctx.self });
+}
+
+export const tcHelpers = test({ main: Hub, machines: [Hub, Peer, Echo], assert: [SeenCount] });
