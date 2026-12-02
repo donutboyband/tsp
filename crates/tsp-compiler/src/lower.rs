@@ -2246,9 +2246,8 @@ impl<'a> Module<'a> {
                 body: b.clone(),
             })
         };
-        let body_of = |m: &str, s: &str, slot: String| {
-            self.bodies.get(&(m.to_string(), s.to_string(), slot))
-        };
+        let body_of =
+            |m: &str, s: &str, slot: String| self.bodies.get(&(m.to_string(), s.to_string(), slot));
         let machines = self
             .machines
             .iter()
@@ -2374,11 +2373,19 @@ impl<'a> Module<'a> {
             index,
             p_source,
             line_spans,
-            machines: self.machines.iter().map(|m| (m.name.clone(), m.span)).collect(),
+            machines: self
+                .machines
+                .iter()
+                .map(|m| (m.name.clone(), m.span))
+                .collect(),
             states: self
                 .machines
                 .iter()
-                .flat_map(|m| m.states.iter().map(move |s| ((m.name.clone(), s.name.clone()), s.span)))
+                .flat_map(|m| {
+                    m.states
+                        .iter()
+                        .map(move |s| ((m.name.clone(), s.name.clone()), s.span))
+                })
                 .collect(),
             events: self
                 .events
@@ -2410,7 +2417,11 @@ impl<'a> Module<'a> {
                     })
                 })
                 .collect(),
-            tests: self.tests.iter().map(|t| (t.name.clone(), t.span)).collect(),
+            tests: self
+                .tests
+                .iter()
+                .map(|t| (t.name.clone(), t.span))
+                .collect(),
             enums: self.enums.borrow().clone(),
         }
     }
@@ -2626,7 +2637,11 @@ impl<'m, 'a> FnCx<'m, 'a> {
 
     /// The statements pushed since `mark`, removed from the current list.
     fn since(&mut self, mark: usize) -> Vec<Stmt> {
-        self.blocks.last_mut().expect("block").drain(mark..).collect()
+        self.blocks
+            .last_mut()
+            .expect("block")
+            .drain(mark..)
+            .collect()
     }
 
     /// `if (cond) { body }`, at the current span.
@@ -3760,7 +3775,8 @@ impl<'m, 'a> FnCx<'m, 'a> {
         let span: TsSpan = c.span.into();
         let name = v.name.clone();
         let same = |this: &Self, e: &Expression| {
-            this.ctx_path(e).is_some_and(|p| p == ["vars".to_string(), name.clone()])
+            this.ctx_path(e)
+                .is_some_and(|p| p == ["vars".to_string(), name.clone()])
         };
         let touches = |this: &Self, e: &Expression| this.may_touch_var(e, &name);
         let target = Expr::Var(v.pname.clone());
@@ -3825,7 +3841,10 @@ impl<'m, 'a> FnCx<'m, 'a> {
         );
         let text = |e: &Expression| {
             let sp = e.span();
-            self.m.src.get(sp.start as usize..sp.end as usize).map(str::trim)
+            self.m
+                .src
+                .get(sp.start as usize..sp.end as usize)
+                .map(str::trim)
         };
         let pure = |e: &Expression| {
             text(e).is_some_and(|t| {
@@ -3837,7 +3856,13 @@ impl<'m, 'a> FnCx<'m, 'a> {
         {
             return None;
         }
-        if ic.arguments.iter().skip(1).filter_map(arg_expr).any(|e| touches(self, e)) {
+        if ic
+            .arguments
+            .iter()
+            .skip(1)
+            .filter_map(arg_expr)
+            .any(|e| touches(self, e))
+        {
             return None;
         }
         let kk = self.expr(key, Some(kt));
@@ -3886,13 +3911,19 @@ impl<'m, 'a> FnCx<'m, 'a> {
         // Syntactic: any mention of the local's name counts.
         let touches = |this: &Self, e: &Expression| {
             let sp = e.span();
-            this.m.src.get(sp.start as usize..sp.end as usize).is_none_or(|t| {
-                t.match_indices(local.as_str()).any(|(i, _)| {
-                    let is_id = |c: char| c.is_alphanumeric() || c == '_' || c == '$';
-                    !t[..i].chars().next_back().is_some_and(|c| is_id(c) || c == '.')
-                        && !t[i + local.len()..].chars().next().is_some_and(is_id)
+            this.m
+                .src
+                .get(sp.start as usize..sp.end as usize)
+                .is_none_or(|t| {
+                    t.match_indices(local.as_str()).any(|(i, _)| {
+                        let is_id = |c: char| c.is_alphanumeric() || c == '_' || c == '$';
+                        !t[..i]
+                            .chars()
+                            .next_back()
+                            .is_some_and(|c| is_id(c) || c == '.')
+                            && !t[i + local.len()..].chars().next().is_some_and(is_id)
+                    })
                 })
-            })
         };
         if let Some(stmt) = self.nested_update(f, &code, &ty, c, span, &same, &touches) {
             return Some(stmt);
@@ -4277,7 +4308,10 @@ impl<'m, 'a> FnCx<'m, 'a> {
                 match &obj.ty {
                     Ty::Seq(t) => {
                         let i = self.expr(&c.expression, Some(&Ty::Int))?;
-                        Some(PE::new(Expr::Index(obj.e.boxed(), i.e.boxed()), (**t).clone()))
+                        Some(PE::new(
+                            Expr::Index(obj.e.boxed(), i.e.boxed()),
+                            (**t).clone(),
+                        ))
                     }
                     Ty::Tuple(fields) => match string_lit(&c.expression) {
                         Some(k) => match fields.iter().find(|(f, _)| *f == k) {
@@ -4670,7 +4704,10 @@ impl<'m, 'a> FnCx<'m, 'a> {
                 Some(PE::new(Expr::Size(obj.e.boxed()), Ty::Int))
             }
             (Ty::Tuple(fields), _) => match fields.iter().find(|(f, _)| f == prop) {
-                Some((_, t)) => Some(PE::new(Expr::Field(obj.e.boxed(), prop.to_string()), t.clone())),
+                Some((_, t)) => Some(PE::new(
+                    Expr::Field(obj.e.boxed(), prop.to_string()),
+                    t.clone(),
+                )),
                 None => {
                     self.err(Diagnostic::error(
                         "tsp/field",
@@ -4827,11 +4864,17 @@ impl<'m, 'a> FnCx<'m, 'a> {
             match (&obj.ty, method, args.len()) {
                 (Ty::Map(k, _), "has", 1) | (Ty::Set(k), "has", 1) => {
                     let x = self.expr(args[0], Some(k))?;
-                    return Some(PE::new(paren(Expr::In(x.e.boxed(), obj.e.boxed())), Ty::Bool));
+                    return Some(PE::new(
+                        paren(Expr::In(x.e.boxed(), obj.e.boxed())),
+                        Ty::Bool,
+                    ));
                 }
                 (Ty::Seq(t), "includes", 1) => {
                     let x = self.expr(args[0], Some(t))?;
-                    return Some(PE::new(paren(Expr::In(x.e.boxed(), obj.e.boxed())), Ty::Bool));
+                    return Some(PE::new(
+                        paren(Expr::In(x.e.boxed(), obj.e.boxed())),
+                        Ty::Bool,
+                    ));
                 }
                 (Ty::Map(k, _), "keys", 0) => {
                     return Some(PE::new(Expr::Keys(obj.e.boxed()), Ty::Seq(k.clone())))
@@ -5118,9 +5161,7 @@ impl<'m, 'a> FnCx<'m, 'a> {
         let ty = Ty::Seq(Box::new(elem.expect("non-empty")));
         let t = self.tmp(ty.clone());
         self.push(StmtKind::Assign(local(&t), Expr::Default(ty.clone())));
-        let append = |v: Expr| {
-            StmtKind::Insert(local(&t), Expr::Size(local(&t).boxed()), v)
-        };
+        let append = |v: Expr| StmtKind::Insert(local(&t), Expr::Size(local(&t).boxed()), v);
         for (spread, e) in items {
             if spread {
                 let x = self.local("x", ty.element().expect("seq"));
@@ -5171,7 +5212,10 @@ impl<'m, 'a> FnCx<'m, 'a> {
             } else {
                 BinOp::Ne
             };
-            return Some(PE::new(Expr::Binary(pop, l.e.boxed(), r.e.boxed()), Ty::Bool));
+            return Some(PE::new(
+                Expr::Binary(pop, l.e.boxed(), r.e.boxed()),
+                Ty::Bool,
+            ));
         }
         let l = self.expr(&b.left, None)?;
         let r = self.expr(&b.right, Some(&l.ty))?;

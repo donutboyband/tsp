@@ -44,6 +44,11 @@ cargo build --release
 - `--strategy auto` (the default) uses Snap Pea's portfolio, as `snappea check` does: an
   exhaustive search where one can finish, then guided sampling. `--strategy random` samples
   independent random schedules. Random sampling misses some tutorial bugs that auto finds.
+- `--engine native` (experimental) checks with tsp's own engine instead of Snap Pea: it
+  runs the IR directly with seeded random schedules (any `--strategy` means random), the
+  same specs, liveness rules and trace format. It gives Snap Pea's random results on the
+  semantics models and tutorials (`tests/native.rs`), but finds only what random sampling
+  finds. Snap Pea stays the default and the reference.
 - Human output shows the first 40 and last 60 steps of a long trace (a liveness bug can run
   to the step bound); `--json` always has the full trace.
 
@@ -143,6 +148,11 @@ What the ports had to change, and why:
   - `ir.rs`: the typed program a model lowers to (machines, states, handlers, statements,
     expressions, each statement with its TS span), independent of P. `p.rs` prints it as
     P. The IR is also exposed as `Lowered::program`, for other backends.
+  - `native/`: the experimental native engine. `code.rs` resolves the IR to indexed code,
+    `value.rs` holds copy-on-write values with P's ordering and printing, `run.rs` runs one
+    schedule (a machine runs a handler at once; its sends, announces and creates are seen
+    one per step, in order), and `mod.rs` runs schedules across workers and replays the
+    first bug for its trace.
   - `subset.rs`: the rejection messages (what, why, and what to write instead).
   - `check.rs`: snappea `sema::compile` + parallel `Checker::explore`/`finish`, with results
     remapped to TS.

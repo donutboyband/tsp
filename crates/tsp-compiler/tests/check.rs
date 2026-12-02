@@ -3,6 +3,13 @@
 use tsp_compiler::check::{check, CheckOptions, Status};
 use tsp_compiler::lower::lower;
 
+/// The checker under test: Snap Pea, or the native engine with `TSP_TEST_ENGINE=native`.
+fn engine() -> tsp_compiler::check::Engine {
+    std::env::var("TSP_TEST_ENGINE")
+        .map(|e| e.parse().expect("TSP_TEST_ENGINE"))
+        .unwrap_or_default()
+}
+
 const KYC: &str = include_str!("lower/kyc.ts");
 
 fn run(src: &str, workers: usize) -> tsp_compiler::check::CheckReport {
@@ -16,6 +23,7 @@ fn run(src: &str, workers: usize) -> tsp_compiler::check::CheckReport {
             schedules: 2000,
             seed: 7,
             workers,
+            engine: engine(),
             ..Default::default()
         },
     )
@@ -99,6 +107,7 @@ fn json_report_has_the_stable_shape() {
         &CheckOptions {
             schedules: 2000,
             seed: 7,
+            engine: engine(),
             ..Default::default()
         },
     );
@@ -138,6 +147,7 @@ fn semantics_models_pass() {
                 schedules: 500,
                 seed: 1,
                 workers: 2,
+                engine: engine(),
                 ..Default::default()
             },
         );
@@ -180,6 +190,7 @@ fn every_semantics_assert_is_live_and_located() {
                 &CheckOptions {
                     schedules: 500,
                     seed: 1,
+                    engine: engine(),
                     ..Default::default()
                 },
             );

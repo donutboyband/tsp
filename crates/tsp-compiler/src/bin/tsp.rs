@@ -1,7 +1,8 @@
 //! The `tsp` CLI (SPEC §9).
 //!
 //!   tsp check <file.ts|dir> [--test <name>] [--schedules N] [--max-steps N] [--seed N]
-//!                       [--workers N] [--strategy auto|random] [--json] [--emit-p <dir>]
+//!                       [--workers N] [--strategy auto|random] [--engine snappea|native]
+//!                       [--json] [--emit-p <dir>]
 //!   tsp lower <file.ts> [-o out.p]
 //!   tsp list-tests <file.ts> [--json]
 
@@ -17,7 +18,7 @@ use tsp_compiler::report;
 
 const USAGE: &str = "usage:
   tsp check <file.ts|dir> [--test <name>] [--schedules N] [--max-steps N] [--seed N] [--workers N]
-            [--strategy auto|random] [--json] [--emit-p <dir>]
+            [--strategy auto|random] [--engine snappea|native] [--json] [--emit-p <dir>]
   tsp lower <file.ts> [-o out.p]
   tsp list-tests <file.ts> [--json]
 
@@ -63,6 +64,12 @@ fn parse() -> Result<Args, String> {
                 a.opts.strategy = it
                     .next()
                     .ok_or("--strategy needs auto or random")?
+                    .parse()?
+            }
+            "--engine" => {
+                a.opts.engine = it
+                    .next()
+                    .ok_or("--engine needs snappea or native")?
                     .parse()?
             }
             "--emit-p" => a.emit_p = Some(it.next().ok_or("--emit-p needs a directory")?),

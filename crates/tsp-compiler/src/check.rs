@@ -19,6 +19,28 @@ pub struct CheckOptions {
     pub seed: u32,
     pub workers: usize,
     pub strategy: Strategy,
+    pub engine: Engine,
+}
+
+/// Which checker runs the model.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum Engine {
+    /// Snap Pea, on the generated P.
+    #[default]
+    Snappea,
+    /// The experimental native engine ([`crate::native`]), on the IR. Random schedules only.
+    Native,
+}
+
+impl std::str::FromStr for Engine {
+    type Err = String;
+    fn from_str(s: &str) -> Result<Engine, String> {
+        match s {
+            "snappea" => Ok(Engine::Snappea),
+            "native" => Ok(Engine::Native),
+            other => Err(format!("unknown engine `{other}`: use snappea or native")),
+        }
+    }
 }
 
 /// How schedules are chosen.
@@ -52,6 +74,7 @@ impl Default for CheckOptions {
             seed: 0,
             workers: 1,
             strategy: Strategy::Auto,
+            engine: Engine::Snappea,
         }
     }
 }
@@ -168,6 +191,9 @@ pub fn compile_p(lowered: &Lowered) -> Result<snappea::sema::Analysis, Vec<Diagn
 
 /// Checks `opts.test`, or every test in the model when it is `None`.
 pub fn check_all(lowered: &Lowered, opts: &CheckOptions) -> Vec<CheckReport> {
+    if opts.engine == Engine::Native {
+        return crate::native::check_all(lowered, opts);
+    }
     if opts.test.is_some() || lowered.tests.len() <= 1 {
         return vec![check(lowered, opts)];
     }
@@ -187,6 +213,9 @@ pub fn check_all(lowered: &Lowered, opts: &CheckOptions) -> Vec<CheckReport> {
 }
 
 pub fn check(lowered: &Lowered, opts: &CheckOptions) -> CheckReport {
+    if opts.engine == Engine::Native {
+        return crate::native::check(lowered, opts);
+    }
     let start = Instant::now();
     let analysis = match compile_p(lowered) {
         Ok(a) => a,

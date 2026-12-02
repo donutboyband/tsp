@@ -1,0 +1,149 @@
+//! The native engine (`--engine native`) against Snap Pea, both with random schedules: the
+//! same models pass, and the same injected faults fail the same way.
+//!
+//! `TSP_TEST_ENGINE=native cargo test --test check` also runs the end-to-end check tests
+//! on the native engine. Snap Pea's default `auto` strategy finds bugs random schedules
+//! miss (the Raft, 2PC-with-failure and failure-detector bugs), so those stay Snap Pea's.
+
+use tsp_compiler::check::{check, CheckOptions, CheckReport, Engine, Status, Strategy};
+use tsp_compiler::lower::lower;
+
+fn source(path: &str) -> String {
+    let p = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join(path);
+    std::fs::read_to_string(&p).unwrap_or_else(|e| panic!("{}: {e}", p.display()))
+}
+
+fn tutorial(name: &str) -> String {
+    source(&format!("../../examples/tutorials/{name}"))
+}
+
+fn inject(src: &str, from: &str, to: &str) -> String {
+    assert_eq!(src.matches(from).count(), 1, "injection point `{from}`");
+    src.replace(from, to)
+}
+
+fn run(src: &str, test: Option<&str>, engine: Engine, seed: u32, workers: usize) -> CheckReport {
+    let out = lower("model.ts", src);
+    let l = out
+        .lowered
+        .unwrap_or_else(|| panic!("lowering failed: {:?}", out.diagnostics));
+    check(
+        &l,
+        &CheckOptions {
+            test: test.map(String::from),
+            schedules: 2000,
+            seed,
+            workers,
+            strategy: Strategy::Random,
+            engine,
+            ..Default::default()
+        },
+    )
+}
+
+/// What a result says, without schedule counts or traces.
+fn outcome(r: &CheckReport) -> String {
+    match &r.status {
+        Status::Pass => "pass".into(),
+        Status::Bug(b) => format!(
+            "{} in {} {}",
+            b.kind,
+            b.machine.as_deref().unwrap_or("?"),
+            b.state.as_deref().unwrap_or("?")
+        ),
+        Status::Error => format!("error {:?}", r.diagnostics),
+    }
+}
+
+/// Both engines give the same outcome, and it is `expected`.
+fn same(src: &str, test: Option<&str>, expected: &str) {
+    let native = outcome(&run(src, test, Engine::Native, 1, 1));
+    let snappea = outcome(&run(src, test, Engine::Snappea, 1, 1));
+    assert_eq!(native, snappea, "{test:?}");
+    assert!(native.starts_with(expected), "{test:?}: {native}");
+}
+
+#[test]
+fn semantics_and_liveness_models_pass() {
+    for f in ["control", "helpers", "named", "values"] {
+        same(&source(&format!("tests/semantics/{f}.ts")), None, "pass");
+    }
+    let retry = source("tests/liveness/retry.ts");
+    same(&retry, None, "pass");
+    let no_retry = inject(
+        &retry,
+        r#"ctx.send(ctx.vars.server!, "Request", { client: ctx.self }); // retry"#,
+        "// no retry",
+    );
+    same(&no_retry, None, "liveness");
+}
+
+#[test]
+fn tutorials_pass() {
+    let cs = tutorial("clientServer.ts");
+    for tc in ["tcSingleClient", "tcMultipleClients", "tcAbstractServer"] {
+        same(&cs, Some(tc), "pass");
+    }
+    same(
+        &tutorial("twoPhaseCommit.ts"),
+        Some("tcSingleClientNoFailure"),
+        "pass",
+    );
+    let esp = tutorial("espressoMachine.ts");
+    for tc in [
+        "tcSaneUserUsingCoffeeMachine",
+        "tcCrazyUserUsingCoffeeMachine",
+    ] {
+        same(&esp, Some(tc), "pass");
+    }
+    same(
+        &tutorial("raft.ts"),
+        Some("oneClientThreeServersReliable"),
+        "pass",
+    );
+}
+
+#[test]
+fn tutorial_faults_fail_the_same_way() {
+    let cs = inject(
+        &tutorial("clientServer.ts"),
+        "if (balance - wReq.amount >= 10)",
+        "if (balance - wReq.amount > 10)",
+    );
+    same(
+        &cs,
+        Some("tcAbstractServer"),
+        "assertion in BankBalanceIsAlwaysCorrect",
+    );
+    same(
+        &tutorial("twoPhaseCommit.ts"),
+        Some("tcMultipleClientsNoFailure"),
+        "assertion",
+    );
+    let esp = inject(
+        &tutorial("espressoMachine.ts"),
+        r#"eEspressoButtonPressed: (ctx) => ctx.goto("CoffeeMakerRunGrind"),"#,
+        r#"eEspressoButtonPressed: (ctx) => ctx.goto("CoffeeMakerRunEspresso"),"#,
+    );
+    same(
+        &esp,
+        Some("tcSaneUserUsingCoffeeMachine"),
+        "unhandled-event in EspressoMachineModesOfOperation Ready",
+    );
+}
+
+/// A seed fixes the result: the same bug, schedule and trace with any number of workers.
+#[test]
+fn seeded_runs_replay() {
+    let src = tutorial("twoPhaseCommit.ts");
+    let tc = Some("tcMultipleClientsNoFailure");
+    let a = run(&src, tc, Engine::Native, 3, 1);
+    let b = run(&src, tc, Engine::Native, 3, 4);
+    let (Status::Bug(x), Status::Bug(y)) = (&a.status, &b.status) else {
+        panic!("expected bugs: {a:?} {b:?}")
+    };
+    assert_eq!(a.schedules, b.schedules);
+    assert_eq!(x.message, y.message);
+    assert_eq!(x.trace.len(), y.trace.len());
+    assert!(x.trace.last().is_some_and(|s| s.kind == "bug"));
+}
