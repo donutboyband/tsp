@@ -6,9 +6,9 @@ the small tutorials and up to 1.27× slower on the larger Raft clusters. It find
 bugs in about the same number of schedules. Neither engine finds the unreliable-Raft bug
 with random schedules in 20 × 20,000 tries; Snap Pea's default `auto` strategy does.
 
-So a native interpreter is not, by itself, a speedup. What the engine buys is control:
-new search strategies (PCT, exhaustive search with state hashing) can be built on it
-without going through P.
+So a native interpreter is not, by itself, a speedup. What the engine buys is control over
+search. **With PCT added, it finds the Raft bug on every seed**, in about the time Snap
+Pea's portfolio takes (see [Search strategies](#search-strategies)).
 
 ## Setup
 
@@ -23,7 +23,8 @@ without going through P.
 To reproduce (about 8 minutes):
 
 ```bash
-cargo run --release --example native_bench -- --seeds 20 --schedules 2000 --bug-cap 20000
+cargo run --release --example native_bench -- --seeds 20 --schedules 2000 --bug-cap 20000 \
+  --only throughput   # or bugs; search (about 15 minutes) used --seeds 5
 ```
 
 ## Checking cost
@@ -85,3 +86,64 @@ These are ordinary interpreter costs. The obvious levers are evaluating places b
 instead of cloning `Rc`s, keeping the enabled set incrementally, and compiling expressions
 to closures or bytecode. None changes the conclusion above: a faster interpreter doesn't
 find the Raft bug; a better search does.
+
+## Search strategies
+
+PCT (probabilistic concurrency testing) gives machines random priorities, always runs the
+highest enabled one, and at *depth* random steps drops the running machine to the lowest
+priority. It is unfair, so its schedules use the unfair step bound (a tenth of the fair
+one) and skip the liveness temperature check. The native engine's `--strategy pct` uses
+depth 10, as Snap Pea's does; `auto` runs a random schedule, then PCT at 10, then at 20,
+in turn. Change points fall among the first *n* steps, *n* estimated from 8 random
+schedules of the same seed, so every schedule replays from its index.
+
+One worker, seeds 1–5, at most 20000 schedules per seed. Medians over the seeds that found the bug.
+
+| Test | Engine | Strategy | found | schedules to bug | ms to bug |
+|---|---|---|---|---|---|
+| tcMultipleClientsWithFailure | Snap Pea | auto | 5/5 | 5 | 37.2 |
+|  | Snap Pea | pct 10 | 5/5 | 1588 | 125.3 |
+|  | native | auto | 5/5 | 1214 | 56.9 |
+|  | native | pct 1 | 5/5 | 10585 | 473.8 |
+|  | native | pct 3 | 5/5 | 3290 | 150.1 |
+|  | native | pct 10 | 5/5 | 979 | 46.0 |
+|  | native | pct 20 | 5/5 | 595 | 28.3 |
+| oneClientThreeServersUnreliable | Snap Pea | auto | 5/5 | 207 | 288.6 |
+|  | Snap Pea | pct 10 | 5/5 | 796 | 693.1 |
+|  | native | auto | 5/5 | 2148 | 1208.1 |
+|  | native | pct 1 | 0/5 | – | – |
+|  | native | pct 3 | 3/5 | 14772 | 12086.4 |
+|  | native | pct 10 | 5/5 | 295 | 150.0 |
+|  | native | pct 20 | 5/5 | 1478 | 537.1 |
+| oneClientFiveServersUnreliable | Snap Pea | auto | 5/5 | 262 | 661.0 |
+|  | Snap Pea | pct 10 | 5/5 | 519 | 642.0 |
+|  | native | auto | 5/5 | 1092 | 1482.6 |
+|  | native | pct 1 | 0/5 | – | – |
+|  | native | pct 3 | 2/5 | 3532 | 5714.3 |
+|  | native | pct 10 | 5/5 | 611 | 644.2 |
+|  | native | pct 20 | 5/5 | 238 | 204.1 |
+| twoClientsThreeServersUnreliable | Snap Pea | auto | 5/5 | 564 | 1132.3 |
+|  | Snap Pea | pct 10 | 5/5 | 1214 | 1540.5 |
+|  | native | auto | 5/5 | 452 | 621.4 |
+|  | native | pct 1 | 0/5 | – | – |
+|  | native | pct 3 | 1/5 | 3042 | 5232.7 |
+|  | native | pct 10 | 5/5 | 843 | 1021.2 |
+|  | native | pct 20 | 5/5 | 138 | 128.4 |
+
+- Random schedules never find the Raft bug (0 of 20 seeds above). PCT at depth 10 finds
+  it on every seed, in about as many schedules as Snap Pea's PCT at depth 10, in less
+  time. Depth 20 is faster still on two of the three tests.
+- Depths 1 and 3 are too shallow: the bug needs several orderings forced at once.
+- These `auto` rows are from the first mix (random, then depths 3, 10 and 20). Dropping
+  depth 3, the current mix finds the bug on every seed (1–5) with these medians:
+
+| Test | Snap Pea auto: schedules, ms | native auto: schedules, ms |
+|---|---|---|
+| oneClientThreeServersUnreliable | 207, 289 | 1,775, 759 |
+| oneClientFiveServersUnreliable | 262, 661 | 512, 696 |
+| twoClientsThreeServersUnreliable | 564, 1,132 | 726, 664 |
+
+- In 2PC with failures, both engines' PCT find the read/write assertion; Snap Pea's
+  portfolio finds it in 5 schedules.
+- Snap Pea's portfolio also detects liveness bugs as repeating cycles (state hashing).
+  The native engine can't yet, so the failure detector's liveness bug is still Snap Pea's.

@@ -2,8 +2,9 @@
 //! same models pass, and the same injected faults fail the same way.
 //!
 //! `TSP_TEST_ENGINE=native cargo test --test check` also runs the end-to-end check tests
-//! on the native engine. Snap Pea's default `auto` strategy finds bugs random schedules
-//! miss (the Raft, 2PC-with-failure and failure-detector bugs), so those stay Snap Pea's.
+//! on the native engine. Random schedules miss the deep Raft bug; the native engine's PCT
+//! finds it. Liveness bugs that need cycle detection (the failure detector's) stay Snap
+//! Pea's.
 
 use tsp_compiler::check::{check, CheckOptions, CheckReport, Engine, Status, Strategy};
 use tsp_compiler::lower::lower;
@@ -23,6 +24,18 @@ fn inject(src: &str, from: &str, to: &str) -> String {
 }
 
 fn run(src: &str, test: Option<&str>, engine: Engine, seed: u32, workers: usize) -> CheckReport {
+    run_with(src, test, engine, seed, workers, Strategy::Random, 2000)
+}
+
+fn run_with(
+    src: &str,
+    test: Option<&str>,
+    engine: Engine,
+    seed: u32,
+    workers: usize,
+    strategy: Strategy,
+    schedules: usize,
+) -> CheckReport {
     let out = lower("model.ts", src);
     let l = out
         .lowered
@@ -31,10 +44,10 @@ fn run(src: &str, test: Option<&str>, engine: Engine, seed: u32, workers: usize)
         &l,
         &CheckOptions {
             test: test.map(String::from),
-            schedules: 2000,
+            schedules,
             seed,
             workers,
-            strategy: Strategy::Random,
+            strategy,
             engine,
             ..Default::default()
         },
@@ -146,4 +159,29 @@ fn seeded_runs_replay() {
     assert_eq!(x.message, y.message);
     assert_eq!(x.trace.len(), y.trace.len());
     assert!(x.trace.last().is_some_and(|s| s.kind == "bug"));
+}
+
+/// PCT finds the Raft bug random schedules miss, and replays it the same with any number
+/// of workers.
+#[test]
+fn pct_finds_the_raft_bug() {
+    let src = tutorial("raft.ts");
+    let tc = Some("oneClientThreeServersUnreliable");
+    let a = run_with(&src, tc, Engine::Native, 1, 1, Strategy::Pct, 20_000);
+    let Status::Bug(b) = &a.status else {
+        panic!("expected the Raft bug, got {a:?}")
+    };
+    assert_eq!(b.kind, "assertion");
+    assert_eq!(b.machine.as_deref(), Some("SafetyLeaderCompleteness"));
+    assert!(b
+        .message
+        .contains("was committed before but not in the new leader's log"));
+    let c = run_with(&src, tc, Engine::Native, 1, 4, Strategy::Pct, 20_000);
+    let Status::Bug(d) = &c.status else {
+        panic!("expected the Raft bug with 4 workers, got {c:?}")
+    };
+    assert_eq!((a.schedules, &b.message), (c.schedules, &d.message));
+    // `auto` mixes random and PCT schedules, and finds it too.
+    let e = run_with(&src, tc, Engine::Native, 1, 1, Strategy::Auto, 20_000);
+    assert!(matches!(e.status, Status::Bug(_)), "{e:?}");
 }

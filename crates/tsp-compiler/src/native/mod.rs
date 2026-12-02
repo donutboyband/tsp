@@ -14,7 +14,7 @@ pub mod value;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Instant;
 
-use crate::check::{Bug, CheckOptions, CheckReport, Status, TraceStep};
+use crate::check::{Bug, CheckOptions, CheckReport, Status, Strategy, TraceStep, PCT_DEPTH};
 use crate::diag::{Diagnostic, Location};
 use crate::lower::Lowered;
 
@@ -26,11 +26,95 @@ fn schedule_seed(seed: u32, i: usize) -> u64 {
     ((seed as u64) << 32) ^ (i as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15)
 }
 
-fn limits(opts: &CheckOptions) -> run::Limits {
-    let max_steps = opts.max_steps.unwrap_or(MAX_STEPS);
-    run::Limits {
-        max_steps,
-        temperature: (max_steps / 2).max(1),
+/// How each schedule of a check is run. Everything here follows from the options, the
+/// seed and the model, so a schedule replays from its index alone.
+pub struct Plan {
+    strategy: Strategy,
+    /// Random schedules: fair, with the liveness temperature check.
+    fair: run::Limits,
+    /// PCT schedules: unfair, so a tenth of the steps and no temperature check (a hot spec
+    /// at the end of a run is still a bug).
+    unfair: run::Limits,
+    /// Steps of a typical schedule, where PCT places its change points.
+    length: usize,
+}
+
+/// PCT depths: priority change points per schedule. `auto` cycles through them with
+/// random schedules in between.
+pub const PCT_DEPTHS: [usize; 2] = [10, 20];
+
+impl Plan {
+    pub fn new(code: &code::Code, test: &code::Test, opts: &CheckOptions) -> Plan {
+        let max_steps = opts.max_steps.unwrap_or(MAX_STEPS);
+        let fair = run::Limits {
+            max_steps,
+            temperature: (max_steps / 2).max(1),
+        };
+        let unfair = run::Limits {
+            max_steps: (max_steps / 10).max(1),
+            temperature: usize::MAX,
+        };
+        let mut plan = Plan {
+            strategy: opts.strategy,
+            fair,
+            unfair,
+            length: 0,
+        };
+        if opts.strategy != Strategy::Random {
+            // Estimate the length from a few random schedules of the same seed.
+            plan.length = (0..8)
+                .map(|j| {
+                    let mut rt = run::Runtime::new(code, schedule_seed(!opts.seed, j), false);
+                    rt.run(test, unfair);
+                    rt.steps
+                })
+                .max()
+                .unwrap_or(0);
+        }
+        plan
+    }
+
+    /// The PCT depth of schedule `i`, or `None` for a random schedule.
+    pub fn depth(&self, i: usize) -> Option<usize> {
+        match self.strategy {
+            Strategy::Random => None,
+            Strategy::Pct => Some(PCT_DEPTH),
+            Strategy::Auto => match i % (PCT_DEPTHS.len() + 1) {
+                0 => None,
+                k => Some(PCT_DEPTHS[k - 1]),
+            },
+        }
+    }
+
+    /// Runs schedule `i`, recording its trace if `trace`.
+    pub fn run<'c>(
+        &self,
+        code: &'c code::Code,
+        test: &code::Test,
+        seed: u32,
+        i: usize,
+        trace: bool,
+    ) -> run::Runtime<'c> {
+        self.run_with(code, test, seed, i, self.depth(i), trace)
+    }
+
+    /// Runs schedule `i` with PCT at `depth`, or at random for `None`.
+    pub fn run_with<'c>(
+        &self,
+        code: &'c code::Code,
+        test: &code::Test,
+        seed: u32,
+        i: usize,
+        depth: Option<usize>,
+        trace: bool,
+    ) -> run::Runtime<'c> {
+        let rt = run::Runtime::new(code, schedule_seed(seed, i), trace);
+        let (mut rt, lim) = match depth {
+            Some(d) => (rt.with_pct(d, self.length), self.unfair),
+            None => (rt, self.fair),
+        };
+        rt.run(test, lim);
+        rt
     }
 }
 
@@ -97,7 +181,6 @@ pub fn check(lowered: &Lowered, opts: &CheckOptions) -> CheckReport {
     if let Err(e) = code::resolve(&lowered.program) {
         return error(Some(test_name), "tsp/native", e, start);
     }
-    let lim = limits(opts);
     let total = opts.schedules.max(1);
     let next = AtomicUsize::new(0);
     // The lowest schedule index that found a bug, so the result doesn't depend on threads.
@@ -108,13 +191,13 @@ pub fn check(lowered: &Lowered, opts: &CheckOptions) -> CheckReport {
             s.spawn(|| {
                 let code = code::resolve(&lowered.program).expect("resolved once already");
                 let test = &code.tests[ti];
+                let plan = Plan::new(&code, test, opts);
                 loop {
                     let i = next.fetch_add(1, Ordering::Relaxed);
                     if i >= total || i >= first_bug.load(Ordering::Relaxed) {
                         break;
                     }
-                    let mut rt = run::Runtime::new(&code, schedule_seed(opts.seed, i), false);
-                    rt.run(test, lim);
+                    let rt = plan.run(&code, test, opts.seed, i, false);
                     if rt.bug.is_some() {
                         first_bug.fetch_min(i, Ordering::Relaxed);
                     }
@@ -134,8 +217,8 @@ pub fn check(lowered: &Lowered, opts: &CheckOptions) -> CheckReport {
     }
     // Replay the buggy schedule, recording its steps.
     let code = code::resolve(&lowered.program).expect("resolved once already");
-    let mut rt = run::Runtime::new(&code, schedule_seed(opts.seed, found), true);
-    rt.run(&code.tests[ti], lim);
+    let test = &code.tests[ti];
+    let mut rt = Plan::new(&code, test, opts).run(&code, test, opts.seed, found, true);
     let bug = rt
         .bug
         .take()

@@ -118,6 +118,70 @@ pub struct Step {
     pub span: Option<TsSpan>,
 }
 
+/// PCT (probabilistic concurrency testing): machines get random priorities, the highest
+/// enabled one runs, and at `depth` random steps the running machine drops to the lowest
+/// priority. A bug that needs `depth` ordering constraints is found with probability at
+/// least 1/(n·k^depth), for n machines and k steps, far better than random for deep bugs.
+struct Pct {
+    /// Machines, highest priority first.
+    order: Vec<usize>,
+    /// Steps at which the running machine's priority drops, sorted.
+    change: Vec<usize>,
+}
+
+impl Pct {
+    /// `depth` change points among the first `length` steps.
+    fn new(rng: &mut Rng, depth: usize, length: usize) -> Pct {
+        let mut change = Vec::with_capacity(depth);
+        if length > 0 {
+            while change.len() < depth.min(length) {
+                let p = rng.below(length);
+                if !change.contains(&p) {
+                    change.push(p);
+                }
+            }
+        }
+        change.sort_unstable();
+        Pct {
+            order: Vec::new(),
+            change,
+        }
+    }
+
+    fn pick(&mut self, rng: &mut Rng, machines: usize, enabled: &[usize], step: usize) -> usize {
+        // New machines take a random place below the first.
+        for m in self.order.len()..machines {
+            if self.order.is_empty() {
+                self.order.push(m);
+            } else {
+                let i = rng.below(self.order.len()) + 1;
+                self.order.insert(i, m);
+            }
+        }
+        let is_enabled = |m: &usize| enabled.binary_search(m).is_ok();
+        if let Ok(i) = self.change.binary_search(&step) {
+            if enabled.len() == 1 {
+                // Nothing to reorder: try the next step instead.
+                self.change.remove(i);
+                let mut p = step + 1;
+                while self.change.binary_search(&p).is_ok() {
+                    p += 1;
+                }
+                let j = self.change.binary_search(&p).unwrap_err();
+                self.change.insert(j, p);
+            } else if let Some(i) = self.order.iter().position(is_enabled) {
+                let m = self.order.remove(i);
+                self.order.push(m);
+            }
+        }
+        *self
+            .order
+            .iter()
+            .find(|m| is_enabled(m))
+            .expect("an enabled machine")
+    }
+}
+
 #[derive(Debug, Clone, Copy)]
 pub struct Limits {
     /// Steps per schedule.
@@ -162,6 +226,7 @@ pub struct Runtime<'c> {
     pub bug: Option<Found>,
     pub steps: usize,
     enabled: Vec<usize>,
+    pct: Option<Pct>,
 }
 
 impl<'c> Runtime<'c> {
@@ -175,7 +240,15 @@ impl<'c> Runtime<'c> {
             bug: None,
             steps: 0,
             enabled: Vec::new(),
+            pct: None,
         }
+    }
+
+    /// Schedules with PCT instead of uniformly at random: `depth` priority change points
+    /// among the first `length` steps.
+    pub fn with_pct(mut self, depth: usize, length: usize) -> Self {
+        self.pct = Some(Pct::new(&mut self.rng, depth, length));
+        self
     }
 
     // ---- names -----------------------------------------------------------------------
@@ -1175,7 +1248,10 @@ impl<'c> Runtime<'c> {
                 self.enabled = enabled;
                 return Ok(());
             }
-            let m = enabled[self.rng.below(enabled.len())];
+            let m = match &mut self.pct {
+                Some(p) => p.pick(&mut self.rng, self.machines.len(), &enabled, self.steps),
+                None => enabled[self.rng.below(enabled.len())],
+            };
             self.enabled = enabled;
             self.step(m)?;
             self.steps += 1;

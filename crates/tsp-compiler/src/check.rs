@@ -52,7 +52,13 @@ pub enum Strategy {
     Auto,
     /// Independent random schedules.
     Random,
+    /// PCT: random machine priorities with [`PCT_DEPTH`] priority change points per
+    /// schedule, which reaches deep orderings far more often than random.
+    Pct,
 }
+
+/// Priority change points per PCT schedule.
+pub const PCT_DEPTH: usize = 10;
 
 impl std::str::FromStr for Strategy {
     type Err = String;
@@ -60,7 +66,10 @@ impl std::str::FromStr for Strategy {
         match s {
             "auto" => Ok(Strategy::Auto),
             "random" => Ok(Strategy::Random),
-            other => Err(format!("unknown strategy `{other}`: use auto or random")),
+            "pct" => Ok(Strategy::Pct),
+            other => Err(format!(
+                "unknown strategy `{other}`: use auto, random or pct"
+            )),
         }
     }
 }
@@ -253,6 +262,12 @@ pub fn check(lowered: &Lowered, opts: &CheckOptions) -> CheckReport {
         strategy: match opts.strategy {
             Strategy::Auto => StrategyKind::Auto,
             Strategy::Random => StrategyKind::Random,
+            Strategy::Pct => StrategyKind::Pct,
+        },
+        strategy_bound: if opts.strategy == Strategy::Pct {
+            PCT_DEPTH
+        } else {
+            0
         },
         ..Default::default()
     };

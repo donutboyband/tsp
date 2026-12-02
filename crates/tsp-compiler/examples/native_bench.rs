@@ -2,7 +2,7 @@
 //!
 //! ```text
 //! cargo run --release --example native_bench -- [--seeds 20] [--schedules 2000]
-//!     [--bug-cap 20000] [--only throughput|bugs]
+//!     [--bug-cap 20000] [--only throughput|bugs|search] [--depths 1,3,10,20]
 //! ```
 //!
 //! Both run random schedules with one worker, so timings don't depend on threads; Snap
@@ -10,6 +10,8 @@
 //!
 //! 1. Checking cost on tests that pass: per schedule and per step.
 //! 2. Bug finding: schedules and time to the first bug, per seed.
+//! 3. Search: Snap Pea's auto and PCT against native auto and PCT at several depths, on
+//!    the bugs random schedules miss.
 //!
 //! Steps differ between the engines. Snap Pea's step is a scheduling point (create, send,
 //! receive). A native step runs a whole handler, or makes one send, announce or create
@@ -21,15 +23,17 @@ use std::time::{Duration, Instant};
 use snappea::checker::engine::{Checker, CheckerOptions, WorkerPool};
 use snappea::checker::strategy::StrategyKind;
 use snappea::sema::Analysis;
-use tsp_compiler::check::compile_p;
+use tsp_compiler::check::{compile_p, CheckOptions, Strategy};
 use tsp_compiler::lower::{lower, Lowered};
-use tsp_compiler::native::{code, run};
+use tsp_compiler::native::{code, Plan};
 
 struct Args {
     seeds: u32,
     schedules: usize,
     bug_cap: usize,
     only: Option<String>,
+    /// PCT depths to try in the search section.
+    depths: Vec<usize>,
 }
 
 fn args() -> Args {
@@ -38,6 +42,7 @@ fn args() -> Args {
         schedules: 2000,
         bug_cap: 20_000,
         only: None,
+        depths: vec![1, 3, 10, 20],
     };
     let mut it = std::env::args().skip(1);
     while let Some(k) = it.next() {
@@ -47,6 +52,7 @@ fn args() -> Args {
             "--schedules" => a.schedules = v.parse().unwrap(),
             "--bug-cap" => a.bug_cap = v.parse().unwrap(),
             "--only" => a.only = Some(v),
+            "--depths" => a.depths = v.split(',').map(|d| d.parse().unwrap()).collect(),
             _ => panic!("unknown option {k}"),
         }
     }
@@ -88,13 +94,25 @@ struct Run {
 }
 
 fn snappea(a: &Analysis, test: &str, seed: u32, iterations: usize) -> Run {
+    snappea_with(a, test, seed, iterations, StrategyKind::Random, 0)
+}
+
+fn snappea_with(
+    a: &Analysis,
+    test: &str,
+    seed: u32,
+    iterations: usize,
+    strategy: StrategyKind,
+    strategy_bound: usize,
+) -> Run {
     let cases = a.program.test_cases();
     let tc = cases.iter().find(|t| t.name == test).expect("test");
     let copts = CheckerOptions {
         iterations,
         seed,
         json_trace: false,
-        strategy: StrategyKind::Random,
+        strategy,
+        strategy_bound,
         ..Default::default()
     };
     let checker = Checker::new(&a.program);
@@ -118,19 +136,35 @@ fn snappea(a: &Analysis, test: &str, seed: u32, iterations: usize) -> Run {
 }
 
 fn native(c: &code::Code, test: &str, seed: u32, iterations: usize) -> Run {
+    native_with(c, test, seed, iterations, Strategy::Random, None)
+}
+
+/// Native schedules with `strategy`; `depths`, if given, overrides its PCT depths:
+/// schedule i uses `depths[i % len]` (0 for a random schedule).
+fn native_with(
+    c: &code::Code,
+    test: &str,
+    seed: u32,
+    iterations: usize,
+    strategy: Strategy,
+    depths: Option<&[usize]>,
+) -> Run {
     let tc = c.tests.iter().find(|t| t.name == test).expect("test");
-    let limits = run::Limits {
-        max_steps: tsp_compiler::native::MAX_STEPS,
-        temperature: tsp_compiler::native::MAX_STEPS / 2,
-    };
     let t = Instant::now();
+    let opts = CheckOptions {
+        strategy,
+        ..Default::default()
+    };
+    let plan = Plan::new(c, tc, &opts);
     let mut steps = 0;
     let mut bug = None;
     let mut schedules = 0;
     for i in 0..iterations {
-        let s = ((seed as u64) << 32) ^ (i as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15);
-        let mut rt = run::Runtime::new(c, s, false);
-        rt.run(tc, limits);
+        let depth = match depths {
+            Some(ds) => Some(ds[i % ds.len()]).filter(|&d| d > 0),
+            None => plan.depth(i),
+        };
+        let rt = plan.run_with(c, tc, seed, i, depth, false);
         steps += rt.steps;
         schedules += 1;
         if rt.bug.is_some() {
@@ -280,6 +314,61 @@ fn main() {
                 let name = if is_native { "" } else { t };
                 println!(
                     "| {name} | {label} | {}/{} | {sched:.0} | {wall:.1} |",
+                    found.len(),
+                    runs.len()
+                );
+            }
+        }
+    }
+
+    if a.only.as_deref().is_none_or(|o| o == "search") {
+        println!(
+            "## Search strategies\n\nOne worker, seeds 1–{}, at most {} schedules per seed. Medians over the seeds that found the bug.\n",
+            a.seeds, a.bug_cap
+        );
+        println!("| Test | Engine | Strategy | found | schedules to bug | ms to bug |");
+        println!("|---|---|---|---|---|---|");
+        type Runner<'m> = Box<dyn Fn(u32) -> Run + 'm>;
+        let tests = [
+            (&tpc, "tcMultipleClientsWithFailure"),
+            (&raft, "oneClientThreeServersUnreliable"),
+            (&raft, "oneClientFiveServersUnreliable"),
+            (&raft, "twoClientsThreeServersUnreliable"),
+        ];
+        for (m, t) in tests {
+            let cap = a.bug_cap;
+            let mut rows: Vec<(&str, String, Runner)> = vec![
+                (
+                    "Snap Pea",
+                    "auto".into(),
+                    Box::new(move |s| snappea_with(&m.p, t, s, cap, StrategyKind::Auto, 0)),
+                ),
+                (
+                    "Snap Pea",
+                    "pct 10".into(),
+                    Box::new(move |s| snappea_with(&m.p, t, s, cap, StrategyKind::Pct, 10)),
+                ),
+                (
+                    "native",
+                    "auto".into(),
+                    Box::new(move |s| native_with(&m.code, t, s, cap, Strategy::Auto, None)),
+                ),
+            ];
+            for d in a.depths.clone() {
+                rows.push((
+                    "native",
+                    format!("pct {d}"),
+                    Box::new(move |s| native_with(&m.code, t, s, cap, Strategy::Pct, Some(&[d]))),
+                ));
+            }
+            for (i, (engine, strat, f)) in rows.iter().enumerate() {
+                let runs: Vec<Run> = (1..=a.seeds).map(f).collect();
+                let found: Vec<&Run> = runs.iter().filter(|r| r.bug.is_some()).collect();
+                let sched = median(found.iter().map(|r| r.bug.unwrap() as f64).collect());
+                let wall = median(found.iter().map(|r| ms(r.wall)).collect());
+                let name = if i == 0 { t } else { "" };
+                println!(
+                    "| {name} | {engine} | {strat} | {}/{} | {sched:.0} | {wall:.1} |",
                     found.len(),
                     runs.len()
                 );

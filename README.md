@@ -44,11 +44,15 @@ cargo build --release
 - `--strategy auto` (the default) uses Snap Pea's portfolio, as `snappea check` does: an
   exhaustive search where one can finish, then guided sampling. `--strategy random` samples
   independent random schedules. Random sampling misses some tutorial bugs that auto finds.
+  `--strategy pct` runs PCT (random machine priorities, 10 priority change points per
+  schedule), which reaches deep orderings such as the Raft bug.
 - `--engine native` (experimental) checks with tsp's own engine instead of Snap Pea: it
-  runs the IR directly with seeded random schedules (any `--strategy` means random), the
-  same specs, liveness rules and trace format. It gives Snap Pea's random results on the
-  semantics models and tutorials (`tests/native.rs`), but finds only what random sampling
-  finds. Snap Pea stays the default and the reference.
+  runs the IR directly, with the same specs, liveness rules and trace format. Its
+  strategies are `random`, `pct` and `auto` (a random schedule, then PCT at depths 10
+  and 20, in turn). It matches Snap Pea's random and PCT results on the semantics
+  models and tutorials (`tests/native.rs`) and finds the Raft bug with PCT. It has no
+  cycle detection, so liveness bugs that only show as a repeating cycle (the failure
+  detector's) are Snap Pea's. Snap Pea stays the default and the reference.
 - Human output shows the first 40 and last 60 steps of a long trace (a liveness bug can run
   to the step bound); `--json` always has the full trace.
 
