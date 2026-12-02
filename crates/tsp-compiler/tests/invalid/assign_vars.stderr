@@ -1,0 +1,4 @@
+invalid/assign_vars.ts:3:94: error[tsp/no-mutation]: assigning to ctx.vars mutates a value in place: P copies values while TS shares references, so model data is immutable
+3 | export const M = machine(E)({ vars: { n: 0 }, initial: "A", states: { A: { entry: (ctx) => { ctx.vars.n = 1; } } } });
+  |                                                                                              ^^^^^^^^^^
+  help: use `ctx.update({ field: value })`

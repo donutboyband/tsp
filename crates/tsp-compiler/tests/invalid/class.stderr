@@ -1,0 +1,4 @@
+invalid/class.ts:3:1: error[tsp/no-class]: classes aren't part of the model subset
+3 | class Foo {}
+  | ^^^^^^^^^^^^
+  help: use `machine(E)({ ... })` for stateful components and plain object types for data

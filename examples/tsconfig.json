@@ -1,0 +1,19 @@
+{
+  "compilerOptions": {
+    "target": "ES2022",
+    "module": "NodeNext",
+    "moduleResolution": "NodeNext",
+    "strict": true,
+    "noEmit": true,
+    "skipLibCheck": true,
+    "paths": {
+      "tsp": [
+        "../packages/tsp/src/index.ts"
+      ]
+    },
+    "allowUnreachableCode": false
+  },
+  "include": [
+    "**/*.ts"
+  ]
+}

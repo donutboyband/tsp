@@ -1,0 +1,4 @@
+invalid/timer.ts:3:78: error[tsp/no-timers]: `setTimeout` can't be modeled: there is no real time in a model
+3 | export const M = machine(E)({ initial: "A", states: { A: { entry: (ctx) => { setTimeout(1); } } } });
+  |                                                                              ^^^^^^^^^^^^^
+  help: model the timer as a machine that sends a Timeout event; the checker explores every arrival order

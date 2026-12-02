@@ -1,0 +1,3 @@
+invalid/bad_state.ts:3:40: error[tsp/machine]: no state named `B`
+3 | export const M = machine(E)({ initial: "B", states: { A: {} } });
+  |                                        ^^^

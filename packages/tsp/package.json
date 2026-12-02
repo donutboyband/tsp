@@ -1,0 +1,20 @@
+{
+  "name": "tsp",
+  "version": "0.0.1",
+  "description": "Write P-semantics models in TypeScript; checked by Snap Pea",
+  "license": "MIT OR Apache-2.0",
+  "type": "module",
+  "types": "./src/index.ts",
+  "exports": {
+    ".": {
+      "types": "./src/index.ts",
+      "default": "./dist/index.js"
+    }
+  },
+  "scripts": {
+    "typecheck": "tsc -p . --noEmit && tsc -p ../../examples && tsc -p ../../crates/tsp-compiler/tests"
+  },
+  "devDependencies": {
+    "typescript": "7.0.2"
+  }
+}

@@ -1,0 +1,8 @@
+invalid/ambient.ts:2:8: error[tsp/ambient]: a function without a body can't be lowered
+2 | export declare function external(n: number): number;
+  |        ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+  help: model files hold the whole model: write the body (P has no overloads or external functions)
+invalid/ambient.ts:3:8: error[tsp/ambient]: `declare` values come from outside the model
+3 | export declare const LIMIT: number;
+  |        ^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+  help: give the const a literal value in this file

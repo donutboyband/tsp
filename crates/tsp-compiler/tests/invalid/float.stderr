@@ -1,0 +1,4 @@
+invalid/float.ts:3:42: error[tsp/float]: a fractional number in an `int` position
+3 | export const M = machine(E)({ vars: { n: 1.5 }, initial: "A", states: { A: {} } });
+  |                                          ^^^
+  help: plain `number` lowers to P int; write `1.5 as Float` for a float variable

@@ -1,0 +1,23 @@
+[package]
+name = "tsp-compiler"
+version = "0.0.1"
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+description = "TypeScript front end for P models, checked by Snap Pea"
+
+[lib]
+name = "tsp_compiler"
+
+[[bin]]
+name = "tsp"
+path = "src/bin/tsp.rs"
+
+[dependencies]
+snappea = { version = "=0.3.0", default-features = false, features = ["checker"] }
+oxc_allocator = "=0.161.0"
+oxc_ast = "=0.161.0"
+oxc_parser = "=0.161.0"
+oxc_span = "=0.161.0"
+oxc_str = "=0.161.0"
+serde_json = { version = "1", features = ["preserve_order"] }

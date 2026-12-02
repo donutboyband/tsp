@@ -1,0 +1,4 @@
+invalid/raise_then_goto.ts:3:117: error[tsp/unreachable]: unreachable: ctx.raise ends the handler, so this never runs
+3 | export const M = machine(E)({ initial: "A", states: { A: { on: { Ping: (ctx, e) => { ctx.raise("Ping", { n: e.n }); ctx.goto("A"); } } } } });
+  |                                                                                                                     ^^^^^^^^^^^^^^
+  help: move this before ctx.raise, or into another state's entry

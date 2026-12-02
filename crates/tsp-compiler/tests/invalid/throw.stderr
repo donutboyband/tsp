@@ -1,0 +1,4 @@
+invalid/throw.ts:3:78: error[tsp/no-exceptions]: exceptions can't be modeled: P has no throw or catch
+3 | export const M = machine(E)({ initial: "A", states: { A: { entry: (ctx) => { throw new Error("x"); } } } });
+  |                                                                              ^^^^^^^^^^^^^^^^^^^^^
+  help: use ctx.assert(cond, message) to report a bug, or model the failure as an event

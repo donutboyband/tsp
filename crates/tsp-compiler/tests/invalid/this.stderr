@@ -1,0 +1,4 @@
+invalid/this.ts:3:84: error[tsp/no-this]: `this` isn't available in a model
+3 | export const M = machine(E)({ initial: "A", states: { A: { entry: function (ctx) { this.x = 1; } } } });
+  |                                                                                    ^^^^^^
+  help: use `ctx.self` for this machine's id and `ctx.vars` for its variables

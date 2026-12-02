@@ -1,0 +1,4 @@
+invalid/date.ts:3:88: error[tsp/no-time]: wall-clock time can't be modeled: the checker explores every ordering
+3 | export const M = machine(E)({ initial: "A", states: { A: { entry: (ctx) => { const t = Date.now(); } } } });
+  |                                                                                        ^^^^^^^^^^
+  help: model time as a Timer machine that sends a Timeout event, and let the checker pick when it arrives

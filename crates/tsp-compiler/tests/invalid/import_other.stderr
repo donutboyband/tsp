@@ -1,0 +1,4 @@
+invalid/import_other.ts:3:1: error[tsp/import]: imports from "node:fs" aren't allowed in a model file
+3 | import fs from "node:fs";
+  | ^^^^^^^^^^^^^^^^^^^^^^^^^
+  help: import only from "tsp"; declare pure helpers as functions in this file

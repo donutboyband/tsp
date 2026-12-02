@@ -1,0 +1,4 @@
+invalid/any.ts:3:17: error[tsp/no-any]: `any` can't be lowered: every value in a model needs a concrete type
+3 | type Bad = { x: any };
+  |                 ^^^
+  help: write the type out: number, boolean, string, a string-literal union, an object type, or a collection

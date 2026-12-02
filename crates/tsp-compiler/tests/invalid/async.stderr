@@ -1,0 +1,4 @@
+invalid/async.ts:3:67: error[tsp/no-async]: async functions can't be modeled: P handlers run to completion
+3 | export const M = machine(E)({ initial: "A", states: { A: { entry: async (ctx) => { await ctx.goto("A"); } } } });
+  |                                                                   ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+  help: model the wait as a state that handles the reply event, e.g. `AwaitingReply: { on: { Reply: ... } }`

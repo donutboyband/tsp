@@ -1,0 +1,4 @@
+invalid/unreachable.ts:3:109: error[tsp/unreachable]: unreachable: ctx.goto ends the handler, so this never runs
+3 | export const M = machine(E)({ vars: { n: 0 }, initial: "A", states: { A: { entry: (ctx) => { ctx.goto("B"); ctx.update({ n: 1 }); } }, B: {} } });
+  |                                                                                                             ^^^^^^^^^^^^^^^^^^^^^
+  help: move this before ctx.goto, or into another state's entry

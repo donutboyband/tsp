@@ -1,0 +1,3 @@
+invalid/unknown_event.ts:3:69: error[tsp/unknown-event]: no event named `Pong`
+3 | export const M = machine(E)({ initial: "A", states: { A: { ignore: ["Pong"] } } });
+  |                                                                     ^^^^^^

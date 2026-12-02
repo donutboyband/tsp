@@ -1,0 +1,4 @@
+invalid/mutation.ts:3:108: error[tsp/no-mutation]: `.push()` mutates a value in place: P copies values while TS shares references, so model data is immutable
+3 | export const M = machine(E)({ vars: { xs: [] as number[] }, initial: "A", states: { A: { entry: (ctx) => { ctx.vars.xs.push(1); } } } });
+  |                                                                                                            ^^^^^^^^^^^^^^^^^^^
+  help: use append(arr, v) and store the result with ctx.update

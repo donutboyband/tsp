@@ -1,0 +1,4 @@
+invalid/random.ts:3:82: error[tsp/no-random]: Math.random() can't be modeled: the checker must control every choice
+3 | export const M = machine(E)({ initial: "A", states: { A: { entry: (ctx) => { if (Math.random() > 0.5) { ctx.goto("A"); } } } } });
+  |                                                                                  ^^^^^^^^^^^^^
+  help: use ctx.chooseBool() or ctx.choose(n) instead of Math.random()

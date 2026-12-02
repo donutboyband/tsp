@@ -1,0 +1,4 @@
+invalid/name_clash.ts:3:27: error[tsp/name-clash]: event `Ping` has the same name as a member of the string union `Phase`
+3 | export const E = events<{ Ping: void }>();
+  |                           ^^^^^^^^^^
+  help: P puts events and enum members in one scope; rename the event or the string

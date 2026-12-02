@@ -1,0 +1,4 @@
+invalid/module_let.ts:3:1: error[tsp/no-outer-state]: module-level `let` is mutable state shared outside the model
+3 | let counter = 0;
+  | ^^^^^^^^^^^^^^^^
+  help: keep state in a machine's `vars`, or make it a `const`

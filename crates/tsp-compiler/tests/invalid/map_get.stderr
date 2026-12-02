@@ -1,0 +1,4 @@
+invalid/map_get.ts:3:136: error[tsp/map-get]: `m.get(k)` may be undefined, which P can't represent
+3 | export const M = machine(E)({ vars: { m: new Map<number, number>() }, initial: "A", states: { A: { on: { Ping: (ctx, e) => { const v = ctx.vars.m.get(e.n); } } } } });
+  |                                                                                                                                        ^^^^^^^^^^^^^^^^^^^
+  help: write `m.get(k)!` when the key must exist (the run fails if it doesn't), or `getOr(m, k, fallback)`

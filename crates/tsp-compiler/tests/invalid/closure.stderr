@@ -1,0 +1,4 @@
+invalid/closure.ts:3:88: error[tsp/no-closure]: functions aren't values in a model: P has no closures
+3 | export const M = machine(E)({ initial: "A", states: { A: { entry: (ctx) => { const f = () => 1; } } } });
+  |                                                                                        ^^^^^^^
+  help: declare a helper `function` at module level and call it by name
