@@ -87,6 +87,27 @@ export interface Ctx<M extends EventMap, V, S extends string> extends BaseCtx<M,
 /** Operations available inside spec monitor handlers. */
 export interface SpecCtx<M extends EventMap, V, S extends string> extends BaseCtx<M, V, S> {}
 
+/** The event map behind `events<...>()`: `EventsOf<typeof E>`. */
+export type EventsOf<E> = E extends Events<infer M> ? M : never;
+
+/**
+ * The `ctx` type of a named handler declared outside `machine(...)`:
+ *
+ * ```ts
+ * type ServerVars = { served: number };
+ * type ServerState = "Serving" | "Done";
+ * function onPing(ctx: MachineCtx<typeof E, ServerVars, ServerState>, e: Payload<typeof E, "Ping">) { ... }
+ * export const Server = machine(E)<ServerVars, ServerState>({ ..., on: { Ping: onPing } });
+ * ```
+ */
+export type MachineCtx<E extends Events<any>, V, S extends string> = Ctx<EventsOf<E>, V, S>;
+
+/** The `ctx` type of a named spec handler. */
+export type SpecMachineCtx<E extends Events<any>, V, S extends string> = SpecCtx<EventsOf<E>, V, S>;
+
+/** The payload type of event `K`: `Payload<typeof E, "Ping">`. */
+export type Payload<E extends Events<any>, K extends keyof EventsOf<E>> = EventsOf<E>[K];
+
 type Handlers<M extends EventMap, C> = {
   [K in EventName<M>]?: (ctx: C, e: M[K]) => void;
 };

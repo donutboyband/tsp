@@ -1,0 +1,8 @@
+invalid/handler_unused.ts:16:33: error[tsp/handler]: `helper` isn't a named handler
+16 |   states: { Idle: { on: { Ping: helper } } },
+   |                                 ^^^^^^
+  help: declare `function name(ctx: MachineCtx<typeof E, Vars, States>, e: Payload<typeof E, "Event">) { ... }` at module level, or write the handler inline
+invalid/handler_unused.ts:6:10: error[tsp/handler]: named handler `onPing` isn't used by any state
+6 | function onPing(ctx: MachineCtx<typeof E, {}, S>, e: Payload<typeof E, "Ping">) {
+  |          ^^^^^^
+  help: a function whose first parameter is a ctx is a handler: reference it in a state, e.g. `on: { Ping: onPing }`, or delete it

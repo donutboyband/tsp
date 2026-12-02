@@ -234,3 +234,94 @@ export const tc = test({ main: M, machines: [M] });
         .expect("send step");
     assert_eq!(send.payload.as_ref().unwrap()["light"], "Green");
 }
+
+/// A state that sends one event from two places: the trace names the call that ran.
+#[test]
+fn trace_names_the_send_that_ran_when_a_state_has_several() {
+    let src = r#"import { events, machine, test } from "tsp";
+export const E = events<{ Go: { n: number } }>();
+export const B = machine(E)({
+  initial: "Wait",
+  states: { Wait: { on: { Go: (ctx, e) => ctx.assert(e.n !== 2, "n is not 2") } } },
+});
+export const A = machine(E)({
+  initial: "Run",
+  states: {
+    Run: {
+      entry: (ctx) => {
+        const b = ctx.new(B);
+        if (ctx.chooseBool()) {
+          ctx.send(b, "Go", { n: 1 }); // first
+        } else {
+          ctx.send(b, "Go", { n: 2 }); // second
+        }
+      },
+    },
+  },
+});
+export const tc = test({ main: A, machines: [A, B] });
+"#;
+    let r = run(src, 1);
+    let Status::Bug(b) = &r.status else {
+        panic!("expected a bug, got {r:?}")
+    };
+    let send = b
+        .trace
+        .iter()
+        .find(|s| s.kind == "send")
+        .expect("a send step");
+    assert_eq!(
+        send.location.as_ref().unwrap().line,
+        line_of(src, "// second")
+    );
+    // Markers are internal: no step shows them.
+    assert!(b.trace.iter().all(|s| s.kind != "other"), "{:?}", b.trace);
+    // A state with one site per event gets no markers.
+    let kyc = lower("kyc.ts", KYC).lowered.unwrap();
+    assert!(!kyc.p_source.contains("@tsp-site"));
+}
+
+const RETRY: &str = include_str!("liveness/retry.ts");
+
+/// Liveness (hot/cold): the retrying client always gets its answer.
+#[test]
+fn liveness_passes_with_retry() {
+    let r = run(RETRY, 2);
+    assert!(matches!(r.status, Status::Pass), "{r:?}");
+}
+
+/// Without the retry, a dropped request leaves the spec hot when the run ends.
+#[test]
+fn liveness_bug_when_the_run_ends_in_a_hot_state() {
+    let src = RETRY.replace(
+        r#"ctx.send(ctx.vars.server!, "Request", { client: ctx.self }); // retry"#,
+        "// no retry",
+    );
+    assert_ne!(src, RETRY);
+    let r = run(&src, 1);
+    let Status::Bug(b) = &r.status else {
+        panic!("expected a liveness bug, got {r:?}")
+    };
+    assert_eq!(b.kind, "liveness");
+    assert_eq!(b.state.as_deref(), Some("Waiting"));
+    assert_eq!(
+        b.location.as_ref().unwrap().line,
+        line_of(&src, "    Waiting: {")
+    );
+}
+
+/// If the network always drops, the client retries forever: a hot cycle.
+#[test]
+fn liveness_bug_when_a_run_stays_hot_forever() {
+    let src = RETRY.replace(
+        "ctx.vars.drops < 2 && ctx.chooseBool()",
+        "ctx.vars.drops >= 0",
+    );
+    assert_ne!(src, RETRY);
+    let r = run(&src, 1);
+    let Status::Bug(b) = &r.status else {
+        panic!("expected a liveness bug, got {r:?}")
+    };
+    assert_eq!(b.kind, "liveness");
+    assert_eq!(b.state.as_deref(), Some("Waiting"));
+}

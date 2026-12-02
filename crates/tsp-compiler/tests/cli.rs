@@ -138,7 +138,7 @@ fn directory_mode_and_emit_p() {
             .as_array()
             .unwrap()
             .len(),
-        2
+        3
     );
     assert!(emit.join("values.p").exists() && emit.join("control.p").exists());
 }

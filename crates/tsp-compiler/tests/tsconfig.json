@@ -4,5 +4,5 @@
     "strict": true, "noEmit": true, "skipLibCheck": true, "allowUnreachableCode": false,
     "paths": { "tsp": ["../../../packages/tsp/src/index.ts"] }
   },
-  "include": ["semantics/**/*.ts", "lower/**/*.ts"]
+  "include": ["semantics/**/*.ts", "lower/**/*.ts", "liveness/**/*.ts"]
 }

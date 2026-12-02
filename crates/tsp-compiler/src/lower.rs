@@ -21,6 +21,9 @@ use crate::ty::{Ty, P_KEYWORDS};
 pub const INIT_STATE: &str = "TspInit";
 
 /// (machine, state, op, event): where a `ctx.send`/`raise`/`announce` happens.
+/// The text of a site marker `print`, followed by the site id.
+pub const SITE_MARKER: &str = "@tsp-site ";
+
 pub type SiteKey = (String, String, String, String);
 
 /// The result of lowering one `.ts` file.
@@ -40,6 +43,9 @@ pub struct Lowered {
     /// (machine, state, op, event) → the TS spans of `ctx.send`/`raise`/`announce` calls,
     /// where op is "send", "raise" or "announce". Traces point their steps here.
     pub sites: HashMap<SiteKey, Vec<TsSpan>>,
+    /// `print "@tsp-site N"` markers placed before sends that share a site key, so a trace
+    /// step can name the exact call.
+    pub site_ids: HashMap<u32, TsSpan>,
     /// (machine, state, event) → the TS span of the `on:` handler.
     pub handlers: HashMap<(String, String, String), TsSpan>,
     pub tests: Vec<(String, TsSpan)>,
@@ -100,7 +106,11 @@ pub fn lower(file: &str, src: &str) -> LowerOutput {
     if m.diags.borrow().is_empty() {
         m.lower_bodies();
     }
-    let diagnostics = m.diags.take();
+    let mut diagnostics = m.diags.take();
+    // A named handler is lowered once per state that uses it; report each problem once.
+    let mut seen = HashSet::new();
+    diagnostics
+        .retain(|d| seen.insert((d.code, d.span.map(|s| (s.start, s.end)), d.message.clone())));
     if !diagnostics.is_empty() {
         return LowerOutput {
             index,
@@ -221,12 +231,19 @@ struct Module<'a> {
     machines: Vec<MachineDecl<'a>>,
     tests: Vec<TestDecl>,
     funcs: Vec<FuncDecl<'a>>,
+    /// Module-level functions whose first parameter is a ctx: lowered in each state that uses them.
+    handler_fns: HashMap<String, &'a Function<'a>>,
+    used_handlers: RefCell<HashSet<String>>,
+    /// Aliases used as a machine's state-name type; they don't become P enums by themselves.
+    state_aliases: HashSet<String>,
     consts: HashMap<String, (String, Ty)>,
     /// Fields passed to `ctx.new(M, {...})`, per machine: the first call's fields and span.
     init_fields: RefCell<HashMap<String, (Vec<String>, TsSpan)>>,
     /// Enums whose values are printed (templates, console.log): each gets a name function.
     printed_enums: RefCell<std::collections::BTreeSet<String>>,
     sites: RefCell<HashMap<SiteKey, Vec<TsSpan>>>,
+    /// Every recorded site, by marker id.
+    site_list: RefCell<Vec<(SiteKey, TsSpan)>>,
     /// Lowered bodies, keyed by (machine, state, slot) where slot is "entry", "exit" or "on:E".
     bodies: HashMap<(String, String, String), Body>,
     init_bodies: HashMap<String, Body>,
@@ -310,10 +327,14 @@ impl<'a> Module<'a> {
             machines: Vec::new(),
             tests: Vec::new(),
             funcs: Vec::new(),
+            handler_fns: HashMap::new(),
+            used_handlers: RefCell::new(HashSet::new()),
+            state_aliases: HashSet::new(),
             consts: HashMap::new(),
             init_fields: RefCell::new(HashMap::new()),
             printed_enums: RefCell::new(Default::default()),
             sites: RefCell::new(HashMap::new()),
+            site_list: RefCell::new(Vec::new()),
             bodies: HashMap::new(),
             init_bodies: HashMap::new(),
             func_bodies: HashMap::new(),
@@ -543,6 +564,40 @@ impl<'a> Module<'a> {
 
     /// The enum with exactly `members`, created if new. P enum members are global, so a
     /// member may belong to only one enum.
+    /// When `t` is a handler's ctx type (`Ctx`, `SpecCtx`, `MachineCtx`, `SpecMachineCtx`, or
+    /// an alias of one), the aliases it names as state names.
+    fn ctx_type(&self, t: &TSType<'a>, depth: usize) -> Option<Vec<String>> {
+        let TSType::TSTypeReference(r) = t else {
+            return None;
+        };
+        let TSTypeName::IdentifierReference(i) = &r.type_name else {
+            return None;
+        };
+        match i.name.as_str() {
+            "Ctx" | "SpecCtx" | "MachineCtx" | "SpecMachineCtx" => Some(
+                r.type_arguments
+                    .as_ref()
+                    .and_then(|a| a.params.get(2))
+                    .and_then(|s| match s {
+                        TSType::TSTypeReference(sr) => match &sr.type_name {
+                            TSTypeName::IdentifierReference(si) => {
+                                Some(si.name.as_str().to_string())
+                            }
+                            _ => None,
+                        },
+                        _ => None,
+                    })
+                    .into_iter()
+                    .collect(),
+            ),
+            other if depth < 8 => {
+                let a = self.aliases.get(other)?;
+                self.ctx_type(&a.type_annotation, depth + 1)
+            }
+            _ => None,
+        }
+    }
+
     fn enum_for(&self, mut members: Vec<String>, hint: &str, span: TsSpan) -> Option<Ty> {
         let mut seen = HashSet::new();
         members.retain(|m| seen.insert(m.clone()));
@@ -634,7 +689,44 @@ impl<'a> Module<'a> {
                 self.aliases.insert(a.id.name.as_str().to_string(), a);
             }
         }
-        // Named string unions become enums named after their alias.
+        // Named handlers, and the state-name aliases their ctx types and `machine(E)<V, S>` name.
+        for (d, _) in &decls {
+            match d {
+                Declaration::FunctionDeclaration(f) => {
+                    let first = f
+                        .params
+                        .items
+                        .first()
+                        .and_then(|p| p.type_annotation.as_ref());
+                    if let (Some(id), Some(t)) = (&f.id, first) {
+                        if let Some(states) = self.ctx_type(&t.type_annotation, 0) {
+                            self.handler_fns.insert(id.name.as_str().to_string(), f);
+                            self.state_aliases.extend(states);
+                        }
+                    }
+                }
+                Declaration::VariableDeclaration(v) => {
+                    for decl in &v.declarations {
+                        if let Some(Expression::CallExpression(c)) =
+                            decl.init.as_ref().map(strip_parens)
+                        {
+                            if let (Expression::CallExpression(_), Some(targs)) =
+                                (&c.callee, &c.type_arguments)
+                            {
+                                if let Some(TSType::TSTypeReference(r)) = targs.params.get(1) {
+                                    if let TSTypeName::IdentifierReference(i) = &r.type_name {
+                                        self.state_aliases.insert(i.name.as_str().to_string());
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+        // Named string unions become enums named after their alias. State-name aliases are
+        // only validated: they become enums only if model data uses them.
         let mut alias_names: Vec<&String> = self.aliases.keys().collect();
         alias_names.sort_by_key(|n| self.aliases[*n].span.start);
         for name in alias_names {
@@ -643,13 +735,25 @@ impl<'a> Module<'a> {
                 a.type_annotation,
                 TSType::TSUnionType(_) | TSType::TSLiteralType(_)
             ) {
-                let _ = self.resolve(&a.type_annotation, name);
+                if self.state_aliases.contains(name) {
+                    let saved = self.enums.borrow().clone();
+                    let _ = self.resolve(&a.type_annotation, name);
+                    *self.enums.borrow_mut() = saved;
+                } else {
+                    let _ = self.resolve(&a.type_annotation, name);
+                }
             }
         }
         // Then every other alias, so a bad one is reported even if nothing uses it yet.
         let mut rest: Vec<&TSTypeAliasDeclaration<'a>> = self.aliases.values().copied().collect();
         rest.sort_by_key(|a| a.span.start);
         for a in rest {
+            // `typeof E` and handler ctx types are only for tsc.
+            if matches!(a.type_annotation, TSType::TSTypeQuery(_))
+                || self.ctx_type(&a.type_annotation, 0).is_some()
+            {
+                continue;
+            }
             if !matches!(
                 a.type_annotation,
                 TSType::TSUnionType(_) | TSType::TSLiteralType(_)
@@ -698,6 +802,24 @@ impl<'a> Module<'a> {
                     v.name.clone()
                 };
             }
+        }
+        let mut unused: Vec<&&'a Function<'a>> = self
+            .handler_fns
+            .iter()
+            .filter(|(n, _)| !self.used_handlers.borrow().contains(*n))
+            .map(|(_, f)| f)
+            .collect();
+        unused.sort_by_key(|f| f.span.start);
+        for f in unused {
+            let name = f.id.as_ref().map(|i| i.name.as_str()).unwrap_or_default();
+            self.err(
+                Diagnostic::error(
+                    "tsp/handler",
+                    f.id.as_ref().map(|i| i.span).unwrap_or(f.span),
+                    format!("named handler `{name}` isn't used by any state"),
+                )
+                .help("a function whose first parameter is a ctx is a handler: reference it in a state, e.g. `on: { Ping: onPing }`, or delete it"),
+            );
         }
         self.check_names();
         self.check_references();
@@ -773,17 +895,7 @@ impl<'a> Module<'a> {
             return;
         }
         // A function whose first parameter is a ctx is a named handler; it is lowered where used.
-        let is_handler = f.params.items.first().is_some_and(|p| {
-            p.type_annotation.as_ref().is_some_and(|t| {
-                matches!(&t.type_annotation, TSType::TSTypeReference(r)
-                    if matches!(&r.type_name, TSTypeName::IdentifierReference(i) if matches!(i.name.as_str(), "Ctx" | "SpecCtx")))
-            })
-        });
-        if is_handler {
-            self.err(
-                Diagnostic::error("tsp/handler", span, "named handlers aren't supported yet")
-                    .help("write the handler inline in the state: `on: { Ping: (ctx, e) => { ... } }`; move pure logic into a helper without ctx"),
-            );
+        if self.handler_fns.contains_key(&name) {
             return;
         }
         let mut params = Vec::new();
@@ -1085,6 +1197,23 @@ impl<'a> Module<'a> {
             states: Vec::new(),
             observes: Vec::new(),
         };
+        // `machine(E)<Vars, States>({...})`: the declared var types win over inference.
+        let declared: Option<Vec<(String, Ty)>> =
+            match c.type_arguments.as_ref().and_then(|t| t.params.first()) {
+                Some(t) => match self.resolve(t, &name) {
+                    Some(Ty::Tuple(fields)) => Some(fields),
+                    Some(_) => {
+                        self.err(Diagnostic::error(
+                            "tsp/vars",
+                            t.span(),
+                            "the vars type must be an object type",
+                        ));
+                        None
+                    }
+                    None => None,
+                },
+                None => None,
+            };
         for p in &obj.properties {
             let ObjectPropertyKind::ObjectProperty(p) = p else {
                 self.err(Diagnostic::error(
@@ -1096,7 +1225,7 @@ impl<'a> Module<'a> {
             };
             let key = key_name(&p.key).unwrap_or_default();
             match key.as_str() {
-                "vars" => self.collect_vars(&mut md, &p.value),
+                "vars" => self.collect_vars(&mut md, &p.value, declared.as_deref()),
                 "initial" => match string_lit(&p.value) {
                     Some(s) => {
                         md.initial = s;
@@ -1165,7 +1294,12 @@ impl<'a> Module<'a> {
         self.machines.push(md);
     }
 
-    fn collect_vars(&mut self, md: &mut MachineDecl<'a>, e: &'a Expression<'a>) {
+    fn collect_vars(
+        &mut self,
+        md: &mut MachineDecl<'a>,
+        e: &'a Expression<'a>,
+        declared: Option<&[(String, Ty)]>,
+    ) {
         let Expression::ObjectExpression(obj) = strip_parens(e) else {
             self.err(Diagnostic::error(
                 "tsp/vars",
@@ -1192,8 +1326,14 @@ impl<'a> Module<'a> {
                 continue;
             };
             let hint = format!("{}_{}", md.name, name);
-            let Some(ty) = self.init_type(&p.value, &hint) else {
-                continue;
+            let ty = match declared.and_then(|d| d.iter().find(|(f, _)| *f == name)) {
+                Some((_, t)) => t.clone(),
+                None => {
+                    let Some(ty) = self.init_type(&p.value, &hint) else {
+                        continue;
+                    };
+                    ty
+                }
             };
             let pname = if self.globals.contains(&name) {
                 format!("v_{name}")
@@ -1337,16 +1477,25 @@ impl<'a> Module<'a> {
                 }
                 Some(FnRef::Func(f))
             }
-            Expression::Identifier(_) => {
-                self.err(
-                    Diagnostic::error(
-                        "tsp/handler",
-                        e.span(),
-                        "named handlers aren't supported yet",
-                    )
-                    .help("write the handler inline as an arrow function: `(ctx, e) => { ... }`"),
-                );
-                None
+            Expression::Identifier(id) => {
+                let name = id.name.as_str();
+                match self.handler_fns.get(name) {
+                    Some(f) => {
+                        self.used_handlers.borrow_mut().insert(name.to_string());
+                        Some(FnRef::Func(f))
+                    }
+                    None => {
+                        self.err(
+                            Diagnostic::error(
+                                "tsp/handler",
+                                id.span,
+                                format!("`{name}` isn't a named handler"),
+                            )
+                            .help("declare `function name(ctx: MachineCtx<typeof E, Vars, States>, e: Payload<typeof E, \"Event\">) { ... }` at module level, or write the handler inline"),
+                        );
+                        None
+                    }
+                }
             }
             other => {
                 self.err(Diagnostic::error(
@@ -1692,6 +1841,22 @@ impl<'a> Module<'a> {
             if let Some(b) = self.lower_init(m) {
                 init_bodies.insert(m.name.clone(), b);
             }
+        }
+        // Keep a site marker only where one state sends the same event from several places.
+        let keep: HashSet<String> = {
+            let sites = self.sites.borrow();
+            self.site_list
+                .borrow()
+                .iter()
+                .enumerate()
+                .filter(|(_, (k, _))| sites.get(k).is_some_and(|v| v.len() > 1))
+                .map(|(i, _)| format!("print \"{SITE_MARKER}{i}\";"))
+                .collect()
+        };
+        for b in bodies.values_mut().chain(init_bodies.values_mut()) {
+            b.lines.retain(|l| {
+                !l.text.starts_with(&format!("print \"{SITE_MARKER}")) || keep.contains(&l.text)
+            });
         }
         self.bodies = bodies;
         self.init_bodies = init_bodies;
@@ -2080,6 +2245,16 @@ impl<'a> Module<'a> {
                 .map(|e| (e.name.clone(), e.payload.clone()))
                 .collect(),
             sites: self.sites.borrow().clone(),
+            site_ids: {
+                let sites = self.sites.borrow();
+                self.site_list
+                    .borrow()
+                    .iter()
+                    .enumerate()
+                    .filter(|(_, (k, _))| sites.get(k).is_some_and(|v| v.len() > 1))
+                    .map(|(i, (_, sp))| (i as u32, *sp))
+                    .collect()
+            },
             handlers: self
                 .machines
                 .iter()
@@ -2251,8 +2426,9 @@ impl<'m, 'a> FnCx<'m, 'a> {
         self.m.err(d);
     }
 
-    /// Records where a send/raise/announce happens, for trace locations.
-    fn site(&self, op: &str, event: &str, span: TsSpan) {
+    /// Records where a send/raise/announce happens, for trace locations, and emits a site
+    /// marker before it. Markers stay only where a state has several sites for one event.
+    fn site(&mut self, op: &str, event: &str, span: TsSpan) {
         if let (Some(m), Some(st)) = (self.machine, &self.state) {
             let key = (
                 m.name.clone(),
@@ -2260,7 +2436,18 @@ impl<'m, 'a> FnCx<'m, 'a> {
                 op.to_string(),
                 event.to_string(),
             );
-            self.m.sites.borrow_mut().entry(key).or_default().push(span);
+            self.m
+                .sites
+                .borrow_mut()
+                .entry(key.clone())
+                .or_default()
+                .push(span);
+            let id = {
+                let mut list = self.m.site_list.borrow_mut();
+                list.push((key, span));
+                list.len() - 1
+            };
+            self.push(format!("print \"{SITE_MARKER}{id}\";"));
         }
     }
 
@@ -3037,15 +3224,15 @@ impl<'m, 'a> FnCx<'m, 'a> {
                     let Some(ev) = self.event_arg(c, 1) else { return };
                     let Some(p) = self.payload_arg(c, 2, ev) else { return };
                     self.cur = Some(span);
-                    self.push(format!("send {}, {}{p};", t.code, ev.name));
                     self.site("send", &ev.name, span);
+                    self.push(format!("send {}, {}{p};", t.code, ev.name));
                 }
                 "raise" | "announce" => {
                     let Some(ev) = self.event_arg(c, 0) else { return };
                     let Some(p) = self.payload_arg(c, 1, ev) else { return };
                     self.cur = Some(span);
-                    self.push(format!("{op} {}{p};", ev.name));
                     self.site(&op, &ev.name, span);
+                    self.push(format!("{op} {}{p};", ev.name));
                 }
                 "goto" => {
                     let Some(a) = c.arguments.first().and_then(arg_expr) else {

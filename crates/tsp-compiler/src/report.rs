@@ -9,6 +9,10 @@ use serde_json::{json, Value};
 use crate::check::{CheckReport, Status, TraceStep};
 use crate::diag::{Diagnostic, LineIndex, Location};
 
+/// Human output shows this many steps of a long trace's start and end.
+const TRACE_HEAD: usize = 40;
+const TRACE_TAIL: usize = 60;
+
 pub const SCHEMA_VERSION: u32 = 1;
 
 /// Exit codes: 0 = pass, 1 = bug found, 2 = model or compile error, 3 = internal error.
@@ -136,7 +140,20 @@ pub fn human(file: &str, index: &LineIndex, r: &CheckReport, color: bool) -> Str
                 r.schedules, r.duration_ms
             ));
             let width = b.trace.len().to_string().len();
+            // A liveness bug's trace can run to the step bound: show its start and its end.
+            let (head, tail) = (TRACE_HEAD, TRACE_TAIL);
+            let long = b.trace.len() > head + tail + 1;
             for (i, s) in b.trace.iter().enumerate() {
+                if long && i >= head && i < b.trace.len() - tail {
+                    if i == head {
+                        out.push_str(&format!(
+                            "  {dim}{:>width$}  ... {} steps omitted (--json has the full trace){reset}\n",
+                            "",
+                            b.trace.len() - head - tail
+                        ));
+                    }
+                    continue;
+                }
                 let what = match s.kind.as_str() {
                     "send" => format!(
                         "{} sends {}{} to {}",

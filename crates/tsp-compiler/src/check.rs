@@ -5,8 +5,8 @@ use std::time::Instant;
 use serde_json::Value;
 use snappea::checker::engine::{Checker, CheckerOptions, WorkerPool};
 
-use crate::diag::{Diagnostic, Location};
-use crate::lower::{Lowered, INIT_STATE};
+use crate::diag::{Diagnostic, Location, TsSpan};
+use crate::lower::{Lowered, INIT_STATE, SITE_MARKER};
 
 #[derive(Debug, Clone)]
 pub struct CheckOptions {
@@ -398,9 +398,20 @@ fn trace(lowered: &Lowered, json: &str) -> Vec<TraceStep> {
         return Vec::new();
     };
     let mut steps = Vec::new();
+    // The exact call named by the site marker just before a send/raise/announce.
+    let mut next_site: Option<TsSpan> = None;
     for e in entries {
         let ty = e["type"].as_str().unwrap_or("");
         let d = &e["details"];
+        if ty == "Print" {
+            if let Some(id) = d["log"].as_str().and_then(|l| l.strip_prefix(SITE_MARKER)) {
+                next_site = id
+                    .parse()
+                    .ok()
+                    .and_then(|i: u32| lowered.site_ids.get(&i).copied());
+                continue;
+            }
+        }
         let s = |k: &str| d[k].as_str().map(clean);
         let machine = if ty.starts_with("Monitor") || ty == "CreateMonitor" {
             s("monitor")
@@ -450,7 +461,10 @@ fn trace(lowered: &Lowered, json: &str) -> Vec<TraceStep> {
                 .states
                 .get(&key(m, st))
                 .map(|sp| ts_loc(lowered, *sp)),
-            // The `ctx.send(...)` call (the first, if the state sends this event from several places).
+            // The `ctx.send(...)` call. When a state has several for one event, a marker named it above.
+            (_, _, "send" | "raise" | "announce") if next_site.is_some() => {
+                next_site.take().map(|sp| ts_loc(lowered, sp))
+            }
             (Some(m), Some(st), "send" | "raise" | "announce") => event
                 .as_ref()
                 .and_then(|ev| {
