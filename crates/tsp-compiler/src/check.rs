@@ -4,6 +4,7 @@ use std::time::Instant;
 
 use serde_json::Value;
 use snappea::checker::engine::{Checker, CheckerOptions, WorkerPool};
+use snappea::checker::strategy::StrategyKind;
 
 use crate::diag::{Diagnostic, Location, TsSpan};
 use crate::lower::{Lowered, INIT_STATE, SITE_MARKER};
@@ -16,6 +17,29 @@ pub struct CheckOptions {
     pub max_steps: Option<usize>,
     pub seed: u32,
     pub workers: usize,
+    pub strategy: Strategy,
+}
+
+/// How schedules are chosen.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum Strategy {
+    /// Snap Pea's default portfolio (exhaustive search where it can finish, then guided
+    /// sampling). It finds the P tutorials' bugs that random sampling misses.
+    #[default]
+    Auto,
+    /// Independent random schedules.
+    Random,
+}
+
+impl std::str::FromStr for Strategy {
+    type Err = String;
+    fn from_str(s: &str) -> Result<Strategy, String> {
+        match s {
+            "auto" => Ok(Strategy::Auto),
+            "random" => Ok(Strategy::Random),
+            other => Err(format!("unknown strategy `{other}`: use auto or random")),
+        }
+    }
 }
 
 impl Default for CheckOptions {
@@ -26,6 +50,7 @@ impl Default for CheckOptions {
             max_steps: None,
             seed: 0,
             workers: 1,
+            strategy: Strategy::Auto,
         }
     }
 }
@@ -195,6 +220,10 @@ pub fn check(lowered: &Lowered, opts: &CheckOptions) -> CheckReport {
         iterations: opts.schedules,
         seed: opts.seed,
         json_trace: true,
+        strategy: match opts.strategy {
+            Strategy::Auto => StrategyKind::Auto,
+            Strategy::Random => StrategyKind::Random,
+        },
         ..Default::default()
     };
     if let Some(n) = opts.max_steps {

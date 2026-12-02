@@ -1,7 +1,7 @@
 //! The `tsp` CLI (SPEC §9).
 //!
 //!   tsp check <file.ts|dir> [--test <name>] [--schedules N] [--max-steps N] [--seed N]
-//!                       [--workers N] [--json] [--emit-p <dir>]
+//!                       [--workers N] [--strategy auto|random] [--json] [--emit-p <dir>]
 //!   tsp lower <file.ts> [-o out.p]
 //!   tsp list-tests <file.ts> [--json]
 
@@ -13,7 +13,8 @@ use tsp_compiler::lower;
 use tsp_compiler::report;
 
 const USAGE: &str = "usage:
-  tsp check <file.ts|dir> [--test <name>] [--schedules N] [--max-steps N] [--seed N] [--workers N] [--json] [--emit-p <dir>]
+  tsp check <file.ts|dir> [--test <name>] [--schedules N] [--max-steps N] [--seed N] [--workers N]
+            [--strategy auto|random] [--json] [--emit-p <dir>]
   tsp lower <file.ts> [-o out.p]
   tsp list-tests <file.ts> [--json]
 
@@ -55,6 +56,12 @@ fn parse() -> Result<Args, String> {
             "--max-steps" => a.opts.max_steps = Some(num(it.next(), "--max-steps")?),
             "--seed" => a.opts.seed = num(it.next(), "--seed")? as u32,
             "--workers" => a.opts.workers = num(it.next(), "--workers")?,
+            "--strategy" => {
+                a.opts.strategy = it
+                    .next()
+                    .ok_or("--strategy needs auto or random")?
+                    .parse()?
+            }
             "--emit-p" => a.emit_p = Some(it.next().ok_or("--emit-p needs a directory")?),
             "-o" => a.out = Some(it.next().ok_or("-o needs a file")?),
             "-h" | "--help" => return Err(USAGE.into()),

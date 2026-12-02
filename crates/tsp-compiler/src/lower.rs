@@ -234,6 +234,8 @@ struct Module<'a> {
     /// Module-level functions whose first parameter is a ctx: lowered in each state that uses them.
     handler_fns: HashMap<String, &'a Function<'a>>,
     used_handlers: RefCell<HashSet<String>>,
+    /// Events whose payload type was rejected.
+    broken_events: HashSet<String>,
     /// Aliases used as a machine's state-name type; they don't become P enums by themselves.
     state_aliases: HashSet<String>,
     consts: HashMap<String, (String, Ty)>,
@@ -329,6 +331,7 @@ impl<'a> Module<'a> {
             funcs: Vec::new(),
             handler_fns: HashMap::new(),
             used_handlers: RefCell::new(HashSet::new()),
+            broken_events: HashSet::new(),
             state_aliases: HashSet::new(),
             consts: HashMap::new(),
             init_fields: RefCell::new(HashMap::new()),
@@ -418,6 +421,9 @@ impl<'a> Module<'a> {
                                 ));
                                 return None;
                             };
+                            if !self.field_name_ok(&name, p.key.span().into()) {
+                                return None;
+                            }
                             let ty =
                                 self.resolve(&ann.type_annotation, &format!("{hint}_{name}"))?;
                             fields.push((name, ty));
@@ -596,6 +602,24 @@ impl<'a> Module<'a> {
             }
             _ => None,
         }
+    }
+
+    /// Object fields become P tuple fields, which can't be P reserved words.
+    fn field_name_ok(&self, name: &str, span: TsSpan) -> bool {
+        if P_KEYWORDS.contains(&name) {
+            self.err(
+                Diagnostic::error(
+                    "tsp/reserved",
+                    span,
+                    format!("`{name}` is a reserved word in P, so it can't name a field"),
+                )
+                .help(format!(
+                    "rename the field, e.g. `{name}_` or a more specific name"
+                )),
+            );
+            return false;
+        }
+        true
     }
 
     fn enum_for(&self, mut members: Vec<String>, hint: &str, span: TsSpan) -> Option<Ty> {
@@ -1063,7 +1087,11 @@ impl<'a> Module<'a> {
             let payload = match &p.type_annotation {
                 Some(a) => match self.resolve(&a.type_annotation, &name) {
                     Some(t) => t,
-                    None => continue,
+                    None => {
+                        // already reported; uses of the event shouldn't add errors
+                        self.broken_events.insert(name);
+                        continue;
+                    }
                 },
                 None => Ty::Void,
             };
@@ -1200,6 +1228,7 @@ impl<'a> Module<'a> {
         // `machine(E)<Vars, States>({...})`: the declared var types win over inference.
         let declared: Option<Vec<(String, Ty)>> =
             match c.type_arguments.as_ref().and_then(|t| t.params.first()) {
+                Some(TSType::TSTypeLiteral(l)) if l.members.is_empty() => Some(Vec::new()),
                 Some(t) => match self.resolve(t, &name) {
                     Some(Ty::Tuple(fields)) => Some(fields),
                     Some(_) => {
@@ -1382,6 +1411,9 @@ impl<'a> Module<'a> {
                         return None;
                     };
                     let k = key_name(&p.key)?;
+                    if !self.field_name_ok(&k, p.key.span().into()) {
+                        return None;
+                    }
                     fields.push((k.clone(), self.init_type(&p.value, &format!("{hint}_{k}"))?));
                 }
                 Some(Ty::Tuple(fields))
@@ -1722,12 +1754,16 @@ impl<'a> Module<'a> {
         }
     }
 
+    fn known_event(&self, name: &str) -> bool {
+        self.event(name).is_some() || self.broken_events.contains(name)
+    }
+
     /// Checks names that refer to events, machines and specs.
     fn check_references(&self) {
         for m in &self.machines {
             for s in &m.states {
                 for (ev, span) in s.ignore.iter().chain(&s.defer) {
-                    if self.event(ev).is_none() {
+                    if !self.known_event(ev) {
                         self.err(Diagnostic::error(
                             "tsp/unknown-event",
                             *span,
@@ -1736,7 +1772,7 @@ impl<'a> Module<'a> {
                     }
                 }
                 for h in &s.on {
-                    if self.event(&h.event).is_none() {
+                    if !self.known_event(&h.event) {
                         self.err(Diagnostic::error(
                             "tsp/unknown-event",
                             h.span,
@@ -1746,7 +1782,7 @@ impl<'a> Module<'a> {
                 }
             }
             for (ev, span) in &m.observes {
-                if self.event(ev).is_none() {
+                if !self.known_event(ev) {
                     self.err(Diagnostic::error(
                         "tsp/unknown-event",
                         *span,
@@ -2375,6 +2411,8 @@ struct FnCx<'m, 'a> {
     machine: Option<&'m MachineDecl<'a>>,
     ctx_name: Option<String>,
     scopes: Vec<HashMap<String, Binding>>,
+    /// Locals whose declaration failed: later uses report nothing more.
+    poisoned: HashSet<String>,
     params: Vec<(String, Ty)>,
     locals: Vec<(String, Ty)>,
     taken: HashSet<String>,
@@ -2418,6 +2456,7 @@ impl<'m, 'a> FnCx<'m, 'a> {
             loops: 0,
             state: None,
             failed: false,
+            poisoned: HashSet::new(),
         }
     }
 
@@ -2575,6 +2614,7 @@ impl<'m, 'a> FnCx<'m, 'a> {
             Expression::CallExpression(c) => match self.ctx_path(&c.callee)?.as_slice() {
                 [op] if op == "goto" => Some("ctx.goto"),
                 [op] if op == "raise" => Some("ctx.raise"),
+                [op] if op == "halt" => Some("ctx.halt"),
                 _ => None,
             },
             Expression::ConditionalExpression(c) => {
@@ -2753,6 +2793,7 @@ impl<'m, 'a> FnCx<'m, 'a> {
                     Some(t) => Some(t),
                     None => {
                         self.failed = true;
+                        self.poisoned.insert(name.to_string());
                         continue;
                     }
                 },
@@ -2764,9 +2805,11 @@ impl<'m, 'a> FnCx<'m, 'a> {
                     d.span,
                     "a local needs an initial value",
                 ));
+                self.poisoned.insert(name.to_string());
                 continue;
             };
             let Some(pe) = self.expr(init, want.as_ref()) else {
+                self.poisoned.insert(name.to_string());
                 continue;
             };
             let ty = match want {
@@ -2781,6 +2824,7 @@ impl<'m, 'a> FnCx<'m, 'a> {
                     Diagnostic::error("tsp/var", d.span, "can't tell this local's type")
                         .help("annotate it, e.g. `let m: MachineId | null = null`"),
                 );
+                self.poisoned.insert(name.to_string());
                 continue;
             }
             let pn = self.local(name, ty.clone());
@@ -3001,6 +3045,10 @@ impl<'m, 'a> FnCx<'m, 'a> {
                         );
                         None
                     }
+                    None if self.poisoned.contains(name) => {
+                        self.failed = true;
+                        None
+                    }
                     None => {
                         self.err(subset::outer_let(id.span.into()));
                         None
@@ -3203,7 +3251,7 @@ impl<'m, 'a> FnCx<'m, 'a> {
             let op = path.join(".");
             let spec_forbidden = matches!(
                 op.as_str(),
-                "send" | "raise" | "new" | "chooseBool" | "choose" | "announce"
+                "send" | "raise" | "new" | "chooseBool" | "choose" | "announce" | "halt"
             );
             if self.is_spec() && spec_forbidden {
                 self.err(Diagnostic::error("tsp/spec-op", span, format!("spec monitors can't use ctx.{op}"))
@@ -3233,6 +3281,14 @@ impl<'m, 'a> FnCx<'m, 'a> {
                     self.cur = Some(span);
                     self.site(&op, &ev.name, span);
                     self.push(format!("{op} {}{p};", ev.name));
+                }
+                "halt" => {
+                    if !c.arguments.is_empty() {
+                        self.err(Diagnostic::error("tsp/halt", span, "ctx.halt() takes no arguments"));
+                        return;
+                    }
+                    self.cur = Some(span);
+                    self.push("raise halt;".to_string());
                 }
                 "goto" => {
                     let Some(a) = c.arguments.first().and_then(arg_expr) else {
@@ -3884,7 +3940,20 @@ impl<'m, 'a> FnCx<'m, 'a> {
             Expression::TSSatisfiesExpression(a) => self.expr(&a.expression, want),
             Expression::CallExpression(c) => self.call(c, want),
             Expression::NewExpression(n) => {
-                let ty = match (self.m.new_collection_type(n, "Local"), want) {
+                // `const m: ReadonlyMap<K, V> = new Map()` takes its type from the annotation.
+                let from_want = n.type_arguments.is_none()
+                    && n.arguments.is_empty()
+                    && match (&n.callee, want) {
+                        (Expression::Identifier(c), Some(Ty::Map(..))) => c.name == "Map",
+                        (Expression::Identifier(c), Some(Ty::Set(_))) => c.name == "Set",
+                        _ => false,
+                    };
+                let ty = if from_want {
+                    want.cloned()
+                } else {
+                    self.m.new_collection_type(n, "Local")
+                };
+                let ty = match (ty, want) {
                     (Some(t), _) => t,
                     (None, _) => {
                         self.failed = true;
@@ -4108,6 +4177,7 @@ impl<'m, 'a> FnCx<'m, 'a> {
             "setTimeout" | "setInterval" | "queueMicrotask" | "setImmediate" => self.err(subset::timer(span, name)),
             "fetch" | "process" | "require" | "fs" | "XMLHttpRequest" | "WebSocket" => self.err(subset::io(span, name)),
             "Promise" => self.err(subset::promise(span)),
+            _ if self.poisoned.contains(name) => self.failed = true,
             _ => self.err(Diagnostic::error("tsp/unknown-name", span, format!("`{name}` isn't defined in the model"))
                 .help("a handler can use ctx, its event, its own locals, module consts and helper functions")),
         }
@@ -4303,6 +4373,23 @@ impl<'m, 'a> FnCx<'m, 'a> {
                 (Some("Promise"), _) => {
                     self.err(subset::promise(span));
                     return None;
+                }
+                // `/` on ints already truncates toward zero, so `Math.trunc(a / b)` is `a / b`.
+                (Some("Math"), "trunc") if c.arguments.len() == 1 => {
+                    let a = arg_expr(&c.arguments[0])?;
+                    let pe = self.expr(a, Some(&Ty::Int))?;
+                    if pe.ty != Ty::Int {
+                        self.err(Diagnostic::error(
+                            "tsp/math",
+                            span,
+                            format!(
+                                "Math.trunc takes an int expression here, not {}",
+                                pe.ty.ts()
+                            ),
+                        ));
+                        return None;
+                    }
+                    return Some(pe);
                 }
                 (Some("Math"), _) => {
                     self.err(

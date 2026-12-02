@@ -60,6 +60,7 @@ export const Values = machine(E)({
         // Integer arithmetic: `number` is P int; division truncates toward zero.
         ctx.assert(ctx.vars.n / 2 === 3, "7 / 2 is 3");
         ctx.assert(-ctx.vars.n / 2 === -3, "-7 / 2 truncates to -3");
+        ctx.assert(Math.trunc(-ctx.vars.n / 2) === -3, "Math.trunc of an int division is the division");
         ctx.assert(ctx.vars.n % 4 === 3, "7 % 4 is 3");
         ctx.assert(clamp(10, 0, LIMIT) === 3 && clamp(-1, 0, LIMIT) === 0 && clamp(2, 0, LIMIT) === 2, "clamp");
 

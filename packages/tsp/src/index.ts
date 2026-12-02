@@ -70,6 +70,11 @@ export interface Ctx<M extends EventMap, V, S extends string> extends BaseCtx<M,
    * (P `raise`). Like `return`, nothing after it runs.
    */
   raise<K extends EventName<M>>(event: K, ...payload: PayloadArgs<M, K>): never;
+  /**
+   * Stops this machine for good (P `raise halt`): events sent to it later are dropped. Like
+   * `return`, nothing after it runs.
+   */
+  halt(): never;
   /** Tells spec monitors about an event without sending it (P `announce`). */
   announce<K extends EventName<M>>(event: K, ...payload: PayloadArgs<M, K>): void;
   /** Creates a machine (P `new`). `init` sets some of its variables before it starts. */

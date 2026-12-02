@@ -16,10 +16,10 @@ model.ts ─► oxc ─► subset check + lowering ─► P source + line map �
 | Milestone | State |
 |---|---|
 | **M0** spike | Done. Hand-written P (`spikes/kyc.p`) and the TS port (`examples/kyc/kyc.ts`) both run through snappea. Deleting `"VerifyResult"` from `Rejected.ignore` reports `unhandled-event` at the TS `Rejected:` line, and restoring it passes. |
-| **M1** core subset | Done except named handlers (rejected with a clear error for now). Two self-checking semantics models exercise every construct (see Tests). 22 invalid models check the rejections. |
-| **M2** spans + output | Done: bug location, every trace step (sends at their `ctx.send` call, handled events at their `on:` handler, state entries at the state), enum values printed by name, no generated-P location in any output, `--json` schema v1, exit codes 0/1/2/3. |
-| **M3** tutorials | Not started. |
-| **M4** liveness/perf | `hot`/`cold` lower and `--workers N` runs parallel exploration, but there is no liveness test or benchmark yet. |
+| **M1** core subset | Done, including named handlers. Three self-checking semantics models exercise every construct (see Tests). 24 invalid models check the rejections. |
+| **M2** spans + output | Done: bug location, every trace step (sends at the exact `ctx.send` call that ran, handled events at their `on:` handler, state entries at the state), enum values printed by name, no generated-P location in any output, `--json` schema v1, exit codes 0/1/2/3. |
+| **M3** tutorials | ClientServer, TwoPhaseCommit, EspressoMachine and FailureDetector are ported (`examples/tutorials/`) and give upstream's results, including with upstream's injected fault. Raft is not ported (see Known gaps). |
+| **M4** liveness/perf | Liveness works: a run that ends in a hot state and a run that stays hot forever are both reported (`tests/liveness/`). `--workers N` runs parallel exploration. No benchmark against hand-written P yet. |
 | **M5** npm | Not started. |
 
 ## Use
@@ -41,9 +41,65 @@ cargo build --release
 - Exit codes: 0 pass, 1 bug found, 2 model or compile error, 3 internal error. With several
   tests, the worst result wins.
 - `--workers 0` uses every core.
+- `--strategy auto` (the default) uses Snap Pea's portfolio, as `snappea check` does: an
+  exhaustive search where one can finish, then guided sampling. `--strategy random` samples
+  independent random schedules. Random sampling misses some tutorial bugs that auto finds.
+- Human output shows the first 40 and last 60 steps of a long trace (a liveness bug can run
+  to the step bound); `--json` always has the full trace.
 
 Editor and type checking: `packages/tsp` holds the authoring library (types and thin stubs).
 `npm run --prefix packages/tsp typecheck` checks the library, `examples/` and the test models.
+
+## Named handlers
+
+A handler can be a module-level function, shared by several states or machines. Type its
+`ctx` with `MachineCtx` (or `SpecMachineCtx` in a spec) and its event with `Payload`:
+
+```ts
+type ServerVars = { served: number };
+type ServerState = "Serving" | "Draining";
+
+function onPing(ctx: MachineCtx<typeof E, ServerVars, ServerState>, e: Payload<typeof E, "Ping">) {
+  ctx.update({ served: ctx.vars.served + 1 });
+  ctx.send(e.from, "Pong");
+}
+
+export const Server = machine(E)<ServerVars, ServerState>({
+  vars: { served: 0 },
+  initial: "Serving",
+  states: { Serving: { on: { Ping: onPing } }, Draining: { on: { Ping: onPing } } },
+});
+```
+
+`tsc` checks the function against each state that uses it (a wrong state name in `goto`, or
+the handler on an event with another payload, is a type error). tsp lowers it once per state
+that uses it. A function whose first parameter is a ctx and that no state uses is an error.
+
+## P tutorials (M3)
+
+`examples/tutorials/` ports four of P's tutorials (MIT, attribution and license in each file
+and in `LICENSE-P.txt`). Each was checked against upstream's P run through `snappea check`,
+and `tests/tutorials.rs` pins the results:
+
+| Tutorial | Upstream result | tsp port |
+|---|---|---|
+| ClientServer | With the `>= 10` fix and upstream's "Hint 3", all three tests pass. Upstream's injected bug (`> 10`, "hint: bug") fails tcAbstractServer: "Bank must accept the withdraw request". Without Hint 3, tcSingleClient reports a liveness bug in `PendingReqs`. | Same three results. |
+| TwoPhaseCommit | tcSingleClientNoFailure passes. tcMultipleClientsNoFailure fails: "Record read is not same as what was written". tcMultipleClientsWithFailure: Progress liveness bug in `WaitForResponses`. | Same. |
+| EspressoMachine | tcSaneUser and tcCrazyUser pass. Injecting "espresso button skips grinding" makes the spec fail in `Ready` on `eInCoffeeBrewingState`. | Same, with the same injected fault. |
+| FailureDetector | Liveness bug in `NodesShutDownButNotDetected`. | Same. |
+
+What the ports had to change, and why:
+
+- **`receive`** (a blocking wait inside a handler) becomes a state that handles the awaited
+  events and defers the rest, which is what `receive` does.
+- **Helper functions that send** (`DoGlobalCommit`, `BroadcastToAllParticipants`) are
+  inlined, because only handlers get a `ctx`. Shared setup code is a named handler.
+- **Module substitution** (`AbstractBankServer -> BankServer`) becomes a driver per variant.
+  Snap Pea requires each test's machines to be closed over what they create, so only the
+  `new` differs between drivers.
+- **Payloads that were a bare int, set or machine** carry a one-field object.
+- **Optional objects** (`tWithDrawReq` before the first request) are a one-element array,
+  because v1 only supports `MachineId | null`.
 
 ## Layout
 
@@ -67,7 +123,8 @@ Editor and type checking: `packages/tsp` holds the authoring library (types and 
 
 - **Semantics models** (`tests/semantics/*.ts`): self-checking models whose `ctx.assert`s
   state what the TS means (integer division, enums, spread, collection helpers, short
-  circuits, update order, loops, shadowing, raise, defer, exit, init fields, choose). They
+  circuits, update order, loops, shadowing, raise, defer, exit, init fields, choose, named
+  handlers). They
   must pass. Then *each* assert is negated in turn, and the checker must report a bug at
   exactly that line with no generated-P location in the output. This catches lowering that
   produces P with different meaning.
@@ -75,7 +132,10 @@ Editor and type checking: `packages/tsp` holds the authoring library (types and 
   `tests/invalid/*.ts → *.stderr` (each must fail, every diagnostic located). Regenerate with
   `UPDATE=1 cargo test`.
 - **End-to-end** (`tests/check.rs`): the KYC bug with 1 and 4 workers, spec assertion
-  locations, JSON shape, enum names in trace payloads.
+  locations, JSON shape, enum names in trace payloads, the exact send site when a state has
+  several, and liveness (`tests/liveness/retry.ts`: passes with retries; without them the run
+  ends hot; with a network that always drops it stays hot forever).
+- **Tutorials** (`tests/tutorials.rs`): the M3 results in the table above.
 - **CLI contract** (`tests/cli.rs`): exit codes, JSON on stdout for bugs and errors, files
   with several tests, directory mode, `--emit-p`.
 
@@ -108,19 +168,27 @@ without a location. CI runs it on the repo and the TypeScript lib files.
 - **`m.get(k)`** is rejected because it may be `undefined`. Write `m.get(k)!` (P fails the run
   if the key is missing) or `getOr(m, k, fallback)`.
 - **Names**: P's reserved words come from snappea's lexer (`ty.rs`). A machine, state,
-  event, test or function with a reserved name is an error. Vars and locals that collide
-  with P names are renamed silently.
+  event, test, function or object field with a reserved name (`state` is a common one) is
+  an error. Vars and locals that collide with P names are renamed silently.
+- **Exact send sites**: when one state sends the same event from several places, tsp puts a
+  hidden `print "@tsp-site N";` before each of those sends. The trace uses it to name the
+  call that ran, and hides it. States with one send per event get no markers.
+- **`ctx.halt()`** is P's `raise halt`: the machine stops, and later events to it are
+  dropped. Like `goto`, it ends the handler.
+- **`Math.trunc(a / b)`** on ints is `a / b`, since int division already truncates.
 - `MachineId | null` is the only optional type in v1. Ambient declarations (`declare`,
   bodiless functions) are rejected: a model file holds the whole model.
 
 ## Known gaps and next steps
 
-1. Named handlers (`on: { Ping: onPing }`). This needs a usable TS type for a handler declared
-   outside `machine(...)`.
-2. A send step with several `ctx.send` calls of the same event in one state points at the
-   first one.
-3. Liveness tests (hot/cold) and a benchmark against hand-written P (M4).
-4. Port the P tutorials (M3), starting with ClientServer.
+1. **Helpers that take a ctx.** Every tutorial port had to inline functions that send
+   events. This is also what blocks a Raft port: about 1,500 lines of P, much of it machine
+   functions that send, plus `any` payloads. Lowering a ctx-taking helper as a P machine
+   function (one copy per machine that calls it) would make Raft practical.
+2. Optional objects (`T | null` for non-machine `T`), and P's `any`.
+3. A benchmark against hand-written P (M4).
+4. Report "proved" when the auto strategy's exhaustive search finishes, as `snappea check`
+   does, instead of "no bugs in N schedules".
 5. Ask Stephen Crowe about the stability of `sema::compile`, `Checker::explore`/`finish`,
    `CheckerOptions` and the `.trace.json` detail keys (0.3.x). This crate pins
    `snappea = "=0.3.0"` and oxc `=0.161.0`.
