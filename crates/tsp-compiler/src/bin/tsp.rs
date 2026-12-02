@@ -5,6 +5,9 @@
 //!   tsp lower <file.ts> [-o out.p]
 //!   tsp list-tests <file.ts> [--json]
 
+#[global_allocator]
+static ALLOCATOR: mimalloc::MiMalloc = mimalloc::MiMalloc;
+
 use std::io::IsTerminal;
 use std::process::ExitCode;
 

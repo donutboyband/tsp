@@ -96,6 +96,32 @@ generated P, median of 5:
 When there is a bug, the extra time is a fixed cost: about 25 ms for the JSON trace and
 40 ms for mapping it to TS. It doesn't grow with the length of the search.
 
+## Whole CLI, 10 workers
+
+The sections above compare models through one shared driver. This one compares the
+commands a user runs: `tsp check` on `raft.ts` against `snappea check` on the upstream
+project and on tsp's generated P, all with 10 workers (`-j 10` / `--workers 10`), wall
+clock including startup, lowering and compiling.
+
+**Throughput** (oneClientFiveServersReliable, 50,000 random schedules): snappea runs about
+8,600 schedules/s on upstream P and 8,300 on the generated P; tsp ran 6,764/s. The cause
+was the allocator: snappea's binary uses mimalloc, and with 10 threads cloning P values the
+system allocator contends. tsp's binary now uses mimalloc too and runs 8,000–8,400/s, the
+same as snappea on the same P within run-to-run noise.
+
+**Time to the first bug** (auto strategy, seeds 1–20, `--max-bugs 1`):
+
+| Test | snappea, upstream P | snappea, generated P | tsp, raft.ts |
+|---|---|---|---|
+| oneClientThreeServersUnreliable | 0.26 s (0.05–1.43) | 0.27 s (0.13–0.83) | 0.35 s (0.10–1.26) |
+| oneClientFiveServersUnreliable | 0.34 s (0.09–0.71) | 0.25 s (0.12–0.88) | 0.30 s (0.12–0.93) |
+| twoClientsThreeServersUnreliable | 0.35 s (0.10–0.64) | 0.34 s (0.11–0.94) | 0.28 s (0.10–1.10) |
+
+Medians, with the range. No pair differs significantly (Mann–Whitney, p ≥ 0.19; tsp
+against snappea on the same generated P, p ≥ 0.72). A first run with 10 seeds had tsp
+slower in two tests; with 20 seeds that went away. The options tsp leaves off
+(`activity_coverage`, `snappea_reports`) only change reporting, not the search.
+
 ## What closed the gap: 1.22× → 1.04×
 
 The first measurement was 1.22× per step. Profiling with `sample` showed the tsp side
@@ -127,8 +153,6 @@ deep copies of collections, not the interpreter.
 
 ## Not covered
 
-- Parallel workers. Both sides use snappea's same worker pool, so this setup gives no
-  reason to expect a different ratio. It wasn't measured.
 - Other models. The other four tutorials are small enough that checking takes
   milliseconds, so the ratio would be dominated by noise.
 - Nested map updates (`put(m, k, put(getOr(m, k, d), k2, v))`) still copy the inner map,

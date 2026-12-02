@@ -19,7 +19,7 @@ model.ts ─► oxc ─► subset check + lowering ─► P source + line map �
 | **M1** core subset | Done, including named handlers. Four self-checking semantics models exercise every construct (see Tests). 25 invalid models check the rejections. |
 | **M2** spans + output | Done: bug location, every trace step (sends and announces at the exact call that ran, handled events at their `on:` handler, state entries at the state), enum values printed by name, no generated-P location in any output, `--json` schema v1, exit codes 0/1/2/3. |
 | **M3** tutorials | Done: ClientServer, TwoPhaseCommit, EspressoMachine, FailureDetector and Raft are ported (`examples/tutorials/`) and give upstream's results, including with upstream's injected faults. |
-| **M4** liveness/perf | Liveness works: a run that ends in a hot state and a run that stays hot forever are both reported (`tests/liveness/`). `--workers N` runs parallel exploration. Benchmarked against hand-written P ([`bench/RESULTS.md`](bench/RESULTS.md)): checking the Raft port costs 1.04× per step, over identical schedules; both find the same bug on every seed, equally fast. |
+| **M4** liveness/perf | Liveness works: a run that ends in a hot state and a run that stays hot forever are both reported (`tests/liveness/`). `--workers N` runs parallel exploration. Benchmarked against hand-written P ([`bench/RESULTS.md`](bench/RESULTS.md)): checking the Raft port costs 1.04× per step, over identical schedules; both find the same bug on every seed, equally fast. End to end with 10 workers, `tsp check` matches `snappea check` in throughput and time to the first bug. |
 | **M5** npm | Not started. |
 
 ## Use

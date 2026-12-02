@@ -21,3 +21,7 @@ oxc_parser = "=0.161.0"
 oxc_span = "=0.161.0"
 oxc_str = "=0.161.0"
 serde_json = { version = "1", features = ["preserve_order"] }
+# The CLI allocates with mimalloc, as snappea's own binaries do: the checker allocates and
+# frees many small values per schedule, and the system allocator scales poorly across
+# worker threads. Only the binary sets it; the library leaves the choice to its user.
+mimalloc = { version = "0.1.52", default-features = false }
