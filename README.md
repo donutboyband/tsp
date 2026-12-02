@@ -159,7 +159,7 @@ What the ports had to change, and why:
   - `report.rs`: human and JSON output. `diag.rs`: TS locations and rendering.
   - `bin/tsp.rs`: the CLI. `ty.rs`: the type mapping and P's reserved words.
 - `crates/tsp-compiler/examples/`: `spike.rs` dumps snappea's raw result for a `.p` or `.ts`
-  file. `corpus.rs` lowers every file named on stdin and reports panics. `bench.rs` is the
+  file. `corpus.rs` lowers every file named on stdin and reports panics. `native_bench.rs` compares the native engine with Snap Pea ([`bench/NATIVE.md`](bench/NATIVE.md)). `bench.rs` is the
   M4 benchmark of a tsp model against hand-written P.
 - `bench/`: the hand-written Raft P (`raft-p/`, upstream, unchanged) and the benchmark
   results (`RESULTS.md`).
