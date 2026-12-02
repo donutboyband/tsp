@@ -101,7 +101,7 @@ pub fn lower(file: &str, src: &str) -> LowerOutput {
             diagnostics,
         };
     }
-    let mut m = Module::new(file);
+    let mut m = Module::new(file, src);
     m.collect(&ret.program);
     if m.diags.borrow().is_empty() {
         m.lower_bodies();
@@ -239,6 +239,8 @@ struct Body {
 
 struct Module<'a> {
     file: String,
+    /// The TS source, for cheap syntactic questions about an expression's text.
+    src: String,
     diags: RefCell<Vec<Diagnostic>>,
     aliases: HashMap<String, &'a TSTypeAliasDeclaration<'a>>,
     resolving: RefCell<HashSet<String>>,
@@ -342,9 +344,10 @@ fn format_escape(s: &str) -> String {
 }
 
 impl<'a> Module<'a> {
-    fn new(file: &str) -> Module<'a> {
+    fn new(file: &str, src: &str) -> Module<'a> {
         Module {
             file: file.to_string(),
+            src: src.to_string(),
             diags: RefCell::new(Vec::new()),
             aliases: HashMap::new(),
             resolving: RefCell::new(HashSet::new()),
@@ -2740,6 +2743,51 @@ impl<'m, 'a> FnCx<'m, 'a> {
         matches!((ident_name(e), &self.ctx_name), (Some(n), Some(c)) if n == c)
     }
 
+    /// Whether evaluating `e` may read (or, through a ctx helper, write) machine var
+    /// `name`. Syntactic and conservative: `ctx.vars.<other>`, `ctx.self` and the
+    /// nondeterministic choices are the only uses of the ctx that don't count.
+    fn may_touch_var(&self, e: &Expression, name: &str) -> bool {
+        let Some(ctx) = self.ctx_name.as_deref() else {
+            return false; // no ctx in scope: no way to reach the vars
+        };
+        let sp = e.span();
+        let Some(text) = self.m.src.get(sp.start as usize..sp.end as usize) else {
+            return true;
+        };
+        let is_id = |c: char| c.is_alphanumeric() || c == '_' || c == '$';
+        let mut rest = text;
+        let mut offset = 0;
+        while let Some(i) = rest.find(ctx) {
+            let at = offset + i;
+            let before = text[..at].chars().next_back();
+            let after = &text[at + ctx.len()..];
+            offset = at + ctx.len();
+            rest = &text[offset..];
+            if before.is_some_and(|c| is_id(c) || c == '.')
+                || after.chars().next().is_some_and(is_id)
+            {
+                continue; // part of another identifier or a property name
+            }
+            let member = |t: &str| -> Option<String> {
+                let t = t.trim_start().strip_prefix('.')?.trim_start();
+                let n = t.find(|c: char| !is_id(c)).unwrap_or(t.len());
+                (n > 0).then(|| t[..n].to_string())
+            };
+            match member(after).as_deref() {
+                Some("self" | "choose" | "chooseBool") => {}
+                Some("vars") => {
+                    let t = after.trim_start().strip_prefix('.').unwrap().trim_start();
+                    match member(&t["vars".len()..]) {
+                        Some(f) if f != name => {}
+                        _ => return true,
+                    }
+                }
+                _ => return true,
+            }
+        }
+        false
+    }
+
     /// `ctx.a.b` → ["a", "b"]
     fn ctx_path(&self, e: &Expression) -> Option<Vec<String>> {
         match strip_parens(e) {
@@ -3285,6 +3333,16 @@ impl<'m, 'a> FnCx<'m, 'a> {
                 let Some(b) = self.assign_target(&a.left) else {
                     return;
                 };
+                // `x = append(x, v)` and friends update the local in place.
+                if a.operator == AssignmentOperator::Assign {
+                    if let Some(stmt) = self.local_in_place(&b, &a.right) {
+                        if let Some(stmt) = stmt {
+                            self.cur = Some(span);
+                            self.push(stmt);
+                        }
+                        return;
+                    }
+                }
                 let Some(rhs) = self.expr(&a.right, Some(&b.ty)) else {
                     return;
                 };
@@ -3712,9 +3770,31 @@ impl<'m, 'a> FnCx<'m, 'a> {
             self.push(format!("{} = {};", v.pname, pe.code));
             return;
         }
-        // Several fields: evaluate every value before assigning any (`{a: b, b: a}` swaps).
+        // Several fields: every value sees the vars as they were before the update
+        // (`{a: b, b: a}` swaps). A field no other value reads is assigned in its turn (in
+        // place when it can be); the others are staged in temps and assigned at the end.
+        let read_by_other: Vec<bool> = (0..assigns.len())
+            .map(|i| {
+                assigns
+                    .iter()
+                    .enumerate()
+                    .any(|(j, (_, e))| j != i && self.may_touch_var(e, &assigns[i].0.name))
+            })
+            .collect();
         let mut staged = Vec::new();
-        for (v, e) in assigns {
+        for (i, (v, e)) in assigns.into_iter().enumerate() {
+            if !read_by_other[i] {
+                if self.in_place(v, e) {
+                    continue;
+                }
+                let Some(pe) = self.expr(e, Some(&v.ty)) else {
+                    return;
+                };
+                self.check_fits(&pe, &v.ty, e.span().into());
+                self.cur = Some(span);
+                self.push(format!("{} = {};", v.pname, pe.code));
+                continue;
+            }
             let Some(pe) = self.expr(e, Some(&v.ty)) else {
                 return;
             };
@@ -3756,6 +3836,28 @@ impl<'m, 'a> FnCx<'m, 'a> {
         self.cur = Some(span);
         self.push(stmt);
         true
+    }
+
+    /// `x = put(x, k, v)` (or `add`, `remove`, `append`) on a local `x`: `Some(stmt)` with the
+    /// in-place P statement (`None` inside after an error), or `None` when it doesn't apply.
+    /// Copying `x` into a temp and mutating that would copy the whole collection.
+    fn local_in_place(&mut self, b: &Binding, rhs: &'a Expression<'a>) -> Option<Option<String>> {
+        let Expression::CallExpression(c) = strip_parens(rhs) else {
+            return None;
+        };
+        let f @ ("put" | "add" | "remove" | "append") = callee_ident(c)? else {
+            return None;
+        };
+        if self.m.func(f).is_some() {
+            return None;
+        }
+        let first = c.arguments.first().and_then(arg_expr)?;
+        let name = ident_name(first)?;
+        if self.lookup(name).map(|x| &x.code) != Some(&b.code) {
+            return None;
+        }
+        let span: TsSpan = c.span.into();
+        Some(self.collection_update(f, &b.code.clone(), &b.ty.clone(), c, span))
     }
 
     /// The P statement that applies `put`/`add`/`remove`/`append` to the variable `target`.

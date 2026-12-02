@@ -9,8 +9,6 @@
 // - The no-op `printLog`, `termsOfLog` (used only by printLog), the unused `role`,
 //   `candidateRoundMap` and `requestResultMap` vars and the unused IsPut/TermLT-style
 //   wrappers are dropped. P's seq insert is `insertAt`.
-// - SafetyLogMatching compares every ordered pair of servers instead of i < j index pairs;
-//   checkLogMatching is symmetric, so it checks the same thing.
 // Upstream's result, which `tests/tutorials.rs` checks: the five *Reliable tests pass, and the
 // three *Unreliable tests (leader crashes and spurious election timeouts) fail
 // SafetyLeaderCompleteness: an entry committed in an earlier term is missing from a new
@@ -384,14 +382,16 @@ function logUpToDateCheck(logs: Log, lastIndex: number, lastTerm: number): boole
 
 function drainRequestQueuesTo(ctx: ServerCtx, target: MachineId) {
   while (ctx.vars.clientPutRequestQueue.length > 0 || ctx.vars.clientGetRequestQueue.length > 0) {
-    const puts = ctx.vars.clientPutRequestQueue;
-    const gets = ctx.vars.clientGetRequestQueue;
-    if (puts.length === 0 || (gets.length > 0 && gets[0].seqNum < puts[0].seqNum)) {
-      ctx.send(target, "eClientGetRequest", forwardedGetRequest(gets[0].payload, ctx.self));
-      ctx.update({ clientGetRequestQueue: remove(gets, 0) });
+    const putFirst =
+      ctx.vars.clientGetRequestQueue.length === 0 ||
+      (ctx.vars.clientPutRequestQueue.length > 0 &&
+        ctx.vars.clientPutRequestQueue[0].seqNum < ctx.vars.clientGetRequestQueue[0].seqNum);
+    if (putFirst) {
+      ctx.send(target, "eClientPutRequest", forwardedPutRequest(ctx.vars.clientPutRequestQueue[0].payload, ctx.self));
+      ctx.update({ clientPutRequestQueue: remove(ctx.vars.clientPutRequestQueue, 0) });
     } else {
-      ctx.send(target, "eClientPutRequest", forwardedPutRequest(puts[0].payload, ctx.self));
-      ctx.update({ clientPutRequestQueue: remove(puts, 0) });
+      ctx.send(target, "eClientGetRequest", forwardedGetRequest(ctx.vars.clientGetRequestQueue[0].payload, ctx.self));
+      ctx.update({ clientGetRequestQueue: remove(ctx.vars.clientGetRequestQueue, 0) });
     }
   }
 }
@@ -448,9 +448,9 @@ function handleRequestVote(ctx: ServerCtx, req: RequestVote) {
   }
 }
 
-// Heartbeats and log synchronization from a leader.
+// Heartbeats and log synchronization from a leader. It edits `ctx.vars.logs` directly,
+// with no local alias of it: an alias would make each edit copy the whole log.
 function handleAppendEntries(ctx: ServerCtx, resp: AppendEntries) {
-  const logs = ctx.vars.logs;
   if (resp.term < ctx.vars.currentTerm) {
     // a heartbeat from a leader with an outdated term
     ctx.send(resp.leader, "eAppendEntriesReply", {
@@ -459,21 +459,21 @@ function handleAppendEntries(ctx: ServerCtx, resp: AppendEntries) {
       success: false,
       matchedIndex: -1,
     });
-  } else if (logs.length <= resp.prevLogIndex) {
+  } else if (ctx.vars.logs.length <= resp.prevLogIndex) {
     // the log is very outdated: re-sync from the end of my log
     ctx.update({ leader: resp.leader });
     ctx.send(resp.leader, "eAppendEntriesReply", {
       sender: ctx.self,
       term: ctx.vars.currentTerm,
       success: false,
-      matchedIndex: logs.length,
+      matchedIndex: ctx.vars.logs.length,
     });
-  } else if (resp.prevLogIndex >= 0 && logs[resp.prevLogIndex].term !== resp.prevLogTerm) {
+  } else if (resp.prevLogIndex >= 0 && ctx.vars.logs[resp.prevLogIndex].term !== resp.prevLogTerm) {
     // consistency check failed: report the first index of the mismatched term
     ctx.update({ leader: resp.leader });
     let ptr = resp.prevLogIndex;
-    const mismatchedTerm = logs[ptr].term;
-    while (ptr > 0 && logs[ptr].term === mismatchedTerm) {
+    const mismatchedTerm = ctx.vars.logs[ptr].term;
+    while (ptr > 0 && ctx.vars.logs[ptr].term === mismatchedTerm) {
       ptr = ptr - 1;
     }
     ctx.send(resp.leader, "eAppendEntriesReply", {
@@ -487,35 +487,38 @@ function handleAppendEntries(ctx: ServerCtx, resp: AppendEntries) {
     // find the first entry that disagrees
     let i = resp.prevLogIndex + 1;
     let j = 0;
-    while (i < logs.length && j < resp.entries.length && logs[i].term === resp.entries[j].term) {
+    while (i < ctx.vars.logs.length && j < resp.entries.length && ctx.vars.logs[i].term === resp.entries[j].term) {
       i = i + 1;
       j = j + 1;
     }
     // delete it and everything after it
-    let synced = logs;
-    while (i < synced.length) {
-      synced = remove(synced, lastLogIndex(synced));
+    while (i < ctx.vars.logs.length) {
+      ctx.update({ logs: remove(ctx.vars.logs, lastLogIndex(ctx.vars.logs)) });
     }
     // append the leader's entries
     j = 0;
     while (j < resp.entries.length) {
-      if (!synced.includes(resp.entries[j])) {
-        synced = insertAt(synced, resp.prevLogIndex + 1 + j, resp.entries[j]);
+      const k = resp.prevLogIndex + 1 + j;
+      if (!ctx.vars.logs.includes(resp.entries[j])) {
+        if (k === ctx.vars.logs.length) {
+          ctx.update({ logs: append(ctx.vars.logs, resp.entries[j]) });
+        } else {
+          ctx.update({ logs: insertAt(ctx.vars.logs, k, resp.entries[j]) });
+        }
       } else {
-        ctx.assert(resp.entries[j] === synced[resp.prevLogIndex + 1 + j], "Inconsistent log entry");
+        ctx.assert(resp.entries[j] === ctx.vars.logs[k], "Inconsistent log entry");
       }
       j = j + 1;
     }
-    ctx.update({ logs: synced });
     if (resp.leaderCommit > ctx.vars.commitIndex) {
-      ctx.update({ commitIndex: min(resp.leaderCommit, lastLogIndex(synced)) });
+      ctx.update({ commitIndex: min(resp.leaderCommit, lastLogIndex(ctx.vars.logs)) });
     }
     executeCommands(ctx);
     ctx.send(resp.leader, "eAppendEntriesReply", {
       sender: ctx.self,
       term: ctx.vars.currentTerm,
       success: true,
-      matchedIndex: lastLogIndex(synced),
+      matchedIndex: lastLogIndex(ctx.vars.logs),
     });
   }
 }
@@ -594,10 +597,8 @@ function leaderCommits(ctx: ServerCtx) {
     ctx.announce("ePutResp", { client: e.client, transId: e.transId, key: e.key, value: e.value });
     const resp: RaftPutResp = { sender: ctx.self, client: e.client, transId: e.transId, key: e.key };
     ctx.send(e.client, "eRaftPutResponse", resp);
-    const cache = ctx.vars.clientPutRequestCache;
-    ctx.update({
-      clientPutRequestCache: put(cache, e.client, put(getOr(cache, e.client, emptyCache), e.transId, resp)),
-    });
+    const inner = put(getOr(ctx.vars.clientPutRequestCache, e.client, emptyCache), e.transId, resp);
+    ctx.update({ clientPutRequestCache: put(ctx.vars.clientPutRequestCache, e.client, inner) });
   }
 }
 
@@ -930,11 +931,9 @@ export const Server = machine(E)<ServerVars, ServerState>({
             key: payload.key,
             value: res.value,
           });
-          const cache = ctx.vars.clientGetRequestCache;
           const empty: ReadonlyMap<number, RaftGetResp> = new Map();
-          ctx.update({
-            clientGetRequestCache: put(cache, payload.client, put(getOr(cache, payload.client, empty), payload.transId, resp)),
-          });
+          const inner = put(getOr(ctx.vars.clientGetRequestCache, payload.client, empty), payload.transId, resp);
+          ctx.update({ clientGetRequestCache: put(ctx.vars.clientGetRequestCache, payload.client, inner) });
         },
         eClientPutRequest: (ctx, payload) => {
           if (checkClientRequestCache(ctx, payload.client, payload.transId)) {
@@ -1128,10 +1127,12 @@ export const View = machine(E)<ViewVars, ViewState>({
       on: {
         eNotifyLog: (ctx, payload) => {
           // keep only the newest log of each server
-          const seen = ctx.vars.lastSeenLogs;
-          if (!seen.has(payload.server) || seen.get(payload.server)! < payload.timestamp) {
+          if (
+            !ctx.vars.lastSeenLogs.has(payload.server) ||
+            ctx.vars.lastSeenLogs.get(payload.server)! < payload.timestamp
+          ) {
             ctx.update({
-              lastSeenLogs: put(seen, payload.server, payload.timestamp),
+              lastSeenLogs: put(ctx.vars.lastSeenLogs, payload.server, payload.timestamp),
               serverLogs: put(ctx.vars.serverLogs, payload.server, payload.log),
             });
           }
@@ -1385,12 +1386,17 @@ export const SafetyLogMatching = spec(E)({
           if (!ctx.vars.allLogs.has(payload.server)) {
             ctx.update({ allLogs: put(ctx.vars.allLogs, payload.server, payload.log) });
           }
+          // each unordered pair once, as upstream's i < j loop
+          let i = 0;
           for (const s1 of ctx.vars.allLogs.keys()) {
+            let j = 0;
             for (const s2 of ctx.vars.allLogs.keys()) {
-              if (s1 !== s2) {
+              if (j > i) {
                 ctx.assert(checkLogMatching(ctx.vars.allLogs.get(s1)!, ctx.vars.allLogs.get(s2)!));
               }
+              j = j + 1;
             }
+            i = i + 1;
           }
         },
       },
@@ -1506,23 +1512,18 @@ export const SafetySynchronization = spec(E)<SyncVars, "Listening">({
         },
         eClientGetRequest: (ctx, payload) => {
           seeRequest(ctx, payload.client, payload.sender, payload.transId);
-          const gets = ctx.vars.getRequestMap;
           const none: ReadonlyMap<number, number> = new Map();
-          ctx.update({
-            getRequestMap: put(gets, payload.client, put(getOr(gets, payload.client, none), payload.transId, payload.key)),
-          });
+          const inner = put(getOr(ctx.vars.getRequestMap, payload.client, none), payload.transId, payload.key);
+          ctx.update({ getRequestMap: put(ctx.vars.getRequestMap, payload.client, inner) });
         },
         eClientPutRequest: (ctx, payload) => {
           seeRequest(ctx, payload.client, payload.sender, payload.transId);
-          const puts = ctx.vars.putRequestMap;
           const none: ReadonlyMap<number, { key: number; value: number }> = new Map();
-          ctx.update({
-            putRequestMap: put(
-              puts,
-              payload.client,
-              put(getOr(puts, payload.client, none), payload.transId, { key: payload.key, value: payload.value }),
-            ),
+          const inner = put(getOr(ctx.vars.putRequestMap, payload.client, none), payload.transId, {
+            key: payload.key,
+            value: payload.value,
           });
+          ctx.update({ putRequestMap: put(ctx.vars.putRequestMap, payload.client, inner) });
         },
         eRaftGetResponse: (ctx, payload) => {
           checkResponseValid(ctx, payload.client, payload.sender, payload.transId);

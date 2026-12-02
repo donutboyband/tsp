@@ -1,0 +1,136 @@
+# M4 benchmark: tsp Raft against hand-written P
+
+**Result:** checking the tsp port of P's Raft tutorial costs **1.04× per step** of checking the
+hand-written P. The two explore identical schedules (the same number of steps per schedule
+in every test, with the same seed), and they find the same bug on every seed, with no
+significant difference in how quickly they find it. Lowering and compiling take about 6 ms,
+against seconds of checking. The spec's goal, "the lowering overhead should be negligible",
+holds after the fixes below; before them, it was 1.22×.
+
+## Setup
+
+- Models: `examples/tutorials/raft.ts` (tsp) and `bench/raft-p/` (P's `Tutorial/6_Raft`,
+  unchanged, commit `260da928`).
+- Harness: `crates/tsp-compiler/examples/bench.rs`. Both models go through the same snappea
+  0.3.0 calls (`sema::compile`, `Checker::explore`, `Checker::finish`) with the same
+  options and **one worker**, so the numbers compare the models, not the drivers. JSON
+  traces are off for both, except in the driver section.
+- Machine: Apple M1 Pro (10 cores), 32 GB, macOS 26.5, rustc 1.100.1, release build.
+
+To reproduce (about 6 minutes):
+
+```bash
+cargo run --release --example bench -- examples/tutorials/raft.ts bench/raft-p \
+  --seeds 5 --schedules 2000 \
+  --failing oneClientThreeServersUnreliable,oneClientFiveServersUnreliable,twoClientsThreeServersUnreliable \
+  --bug-text "was committed before but not in the new leader's log"
+```
+
+The bug-finding table below used `--seeds 20 --only bugs`. Without `--failing`, the harness
+classifies tests itself, with an auto-strategy probe of the hand-written P.
+
+## Size and front end
+
+| | tsp | hand-written P |
+|---|---|---|
+| Model source, code lines (non-blank, non-comment) | 1,554 (TS) | 1,461 (P) |
+| Generated P, code lines | 1,406 | n/a |
+| Lower TS → P (median of 20) | 3.5 ms | n/a |
+| Compile P with snappea (median of 20) | 2.1 ms | 3.6 ms |
+| Front end total | 5.6 ms | 3.6 ms |
+
+## Checking cost
+
+Random strategy, seeds 1–5, 2,000 schedules per seed, the five tests that pass. Medians
+over seeds. A step is a scheduling point of a fair schedule.
+
+| Test | Model | ms | µs / schedule | steps / schedule | ns / step |
+|---|---|---|---|---|---|
+| oneClientOneServerReliable | tsp | 120 | 60 | 140 | 430 |
+| | P | 117 | 59 | 140 | 419 |
+| threeClientsOneServerReliable | tsp | 337 | 168 | 410 | 411 |
+| | P | 320 | 160 | 410 | 391 |
+| oneClientThreeServersReliable | tsp | 656 | 328 | 630 | 521 |
+| | P | 633 | 317 | 630 | 503 |
+| twoClientsThreeServersReliable | tsp | 1,451 | 726 | 1,454 | 499 |
+| | P | 1,392 | 696 | 1,454 | 479 |
+| oneClientFiveServersReliable | tsp | 2,155 | 1,078 | 1,679 | 644 |
+| | P | 2,098 | 1,049 | 1,679 | 626 |
+
+**tsp / P: 1.04× per schedule and per step** (median over tests; the range is 1.02–1.05×).
+Steps per schedule match exactly, so the port makes the same nondeterministic choices in
+the same order as upstream, and the difference is only the cost of executing each step.
+
+## Bug finding
+
+Auto strategy (tsp's default), seeds 1–20, capped at 200,000 schedules, the three tests
+that fail. Every run on both sides found SafetyLeaderCompleteness's "was committed before
+but not in the new leader's log".
+
+| Test | Model | median schedules to the bug | range | median ms |
+|---|---|---|---|---|
+| oneClientThreeServersUnreliable | tsp | 1,266 | 124–6,701 | 1,605 |
+| | P | 1,386 | 156–7,498 | 1,753 |
+| oneClientFiveServersUnreliable | tsp | 486 | 39–2,973 | 1,200 |
+| | P | 314 | 61–3,329 | 759 |
+| twoClientsThreeServersUnreliable | tsp | 482 | 50–3,805 | 1,039 |
+| | P | 682 | 67–1,840 | 1,310 |
+
+The spread within each model is far larger than the difference between them. A Mann–Whitney
+U test on schedules to the bug finds no significant difference in any test (p = 0.60,
+0.34, 0.42). Unlike random sampling, the auto strategy's search depends on the program's
+shape, so the two don't follow the same schedules here. With 5 seeds, the medians had
+suggested tsp was 3× faster; that was noise.
+
+## tsp's driver
+
+`tsp_compiler::check::check()` lowers, compiles, explores with the JSON trace on, and maps
+the trace back to TS. Same test, seed and schedule budget as the bare checker on the
+generated P, median of 5:
+
+| Test | bare checker | + JSON trace | `check()` | `check()` / bare |
+|---|---|---|---|---|
+| oneClientFiveServersReliable (2,000 schedules) | 2,163 ms | 2,170 ms | 2,177 ms | 1.01× |
+| oneClientFiveServersUnreliable (to the first bug) | 415 ms | 439 ms | 481 ms | 1.16× |
+
+When there is a bug, the extra time is a fixed cost: about 25 ms for the JSON trace and
+40 ms for mapping it to TS. It doesn't grow with the length of the search.
+
+## What closed the gap: 1.22× → 1.04×
+
+The first measurement was 1.22× per step. Profiling with `sample` showed the tsp side
+cloning hash tables and vectors that the hand-written P mutates in place. The cause was
+deep copies of collections, not the interpreter.
+
+| Change | Per step |
+|---|---|
+| First port, first lowering | 1.22× |
+| Site-marker `print`s removed (an experiment only, using `--gen-p`) | 1.19× |
+| Port: SafetyLogMatching checks each pair of servers once, as upstream does | 1.15× |
+| Lowering: in-place updates of locals and of multi-field `ctx.update` | 1.08× |
+| Port: update `ctx.vars.x` directly instead of through a local alias | 1.04× |
+
+- **Lowering, `x = append(x, v)` on a local**: lowered to `tmp = x; tmp += …; x = tmp`. While
+  `x` still shares the value, mutating `tmp` copies all of it, so building a list in a loop
+  was quadratic. It's now `x += (sizeof(x), v)`, and likewise for `put`, `add` and `remove`.
+- **Lowering, multi-field `ctx.update`**: every field went through a temp, so that values
+  see the vars from before the update. Now only a field that another value in the same
+  update reads (syntactically, or through a ctx helper) is staged. The others are
+  assigned in their turn, in place where they can be. The semantics models pin swaps,
+  reads of a field updated in the same call, and helpers that write a var during an update.
+- **Port, aliases**: `const seen = ctx.vars.lastSeenLogs; ctx.update({ lastSeenLogs:
+  put(seen, …) })` copies the map, because `seen` still holds it. Writing
+  `put(ctx.vars.lastSeenLogs, …)` with no alias alive is in place. A follower rebuilt its
+  whole log in a local copy on every heartbeat; it now edits `ctx.vars.logs` as upstream
+  edits `logs`.
+- **Site markers** cost about 1%, so they stay.
+
+## Not covered
+
+- Parallel workers. Both sides use snappea's same worker pool, so this setup gives no
+  reason to expect a different ratio. It wasn't measured.
+- Other models. The other four tutorials are small enough that checking takes
+  milliseconds, so the ratio would be dominated by noise.
+- Nested map updates (`put(m, k, put(getOr(m, k, d), k2, v))`) still copy the inner map,
+  where P writes `m[k][k2] = v`. In Raft they run once per client request, not once per
+  step.

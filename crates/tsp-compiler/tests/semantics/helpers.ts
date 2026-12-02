@@ -22,7 +22,7 @@ function broadcast(ctx: MachineCtx<Ev, {}, string>, to: ReadonlySet<MachineId>, 
   return sent;
 }
 
-type HubVars = { peers: ReadonlySet<MachineId>; pinged: number; sum: number };
+type HubVars = { peers: ReadonlySet<MachineId>; pinged: number; sum: number; marks: number; marked: number };
 type HubState = "Gathering" | "Pinging";
 type HubCtx = MachineCtx<Ev, HubVars, HubState>;
 
@@ -32,6 +32,12 @@ function pingAll(ctx: HubCtx, n: number) {
   ctx.update({ pinged: ctx.vars.pinged + sent });
 }
 
+// Writes a var while an update's values are evaluated.
+function mark(ctx: HubCtx): number {
+  ctx.update({ marks: ctx.vars.marks + 100 });
+  return 1;
+}
+
 function addPeer(ctx: HubCtx, peer: MachineId): boolean {
   const before = ctx.vars.peers.size;
   ctx.update({ peers: add(ctx.vars.peers, peer) });
@@ -39,7 +45,7 @@ function addPeer(ctx: HubCtx, peer: MachineId): boolean {
 }
 
 export const Hub = machine(E)<HubVars, HubState>({
-  vars: { peers: new Set(), pinged: 0, sum: 0 },
+  vars: { peers: new Set(), pinged: 0, sum: 0, marks: 0, marked: 0 },
   initial: "Gathering",
   states: {
     Gathering: {
@@ -56,6 +62,9 @@ export const Hub = machine(E)<HubVars, HubState>({
             pingAll(ctx, 10);
             // the helper's update is visible after the call
             ctx.assert(ctx.vars.pinged === 2, "the helper updated pinged");
+            // TS evaluates both values (mark adds 100 to marks), then assigns marks = 0.
+            ctx.update({ marks: 0, marked: mark(ctx) });
+            ctx.assert(ctx.vars.marks === 0 && ctx.vars.marked === 1, "an update assigns after a helper in it ran");
             ctx.goto("Pinging");
           }
         },

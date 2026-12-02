@@ -50,6 +50,7 @@ export const Values = machine(E)({
     m: new Map<number, boolean>() as ReadonlyMap<number, boolean>,
     a: 1,
     b: 2,
+    nn: 0,
     // Same name as a member of Level: the var must not shadow the enum member in P.
     High: 5,
   },
@@ -101,6 +102,24 @@ export const Values = machine(E)({
         // A multi-field update reads every value before assigning any.
         ctx.update({ a: ctx.vars.b, b: ctx.vars.a });
         ctx.assert(ctx.vars.a === 2 && ctx.vars.b === 1, "update swaps");
+
+        // `x = append(x, ...)` and friends update a local in place; copies stay unchanged.
+        let ys = ctx.vars.xs;
+        const zs = ys;
+        ys = append(ys, ys.length);
+        ys = append(ys, ys.length);
+        ctx.assert(ys.length === 2 && ys[1] === 1 && zs.length === 0, "local append leaves copies alone");
+        let ms = ctx.vars.m;
+        ms = put(ms, 7, ms.has(7));
+        ms = remove(ms, 5);
+        ctx.assert(ms.size === 1 && !ms.get(7)! && ctx.vars.m.has(5), "local put and remove");
+        // In a multi-field update, a field another value reads keeps its old value for that read.
+        ctx.update({ xs: append(ctx.vars.xs, 1), n: ctx.vars.xs.length });
+        ctx.assert(ctx.vars.xs.length === 1 && ctx.vars.n === 0, "n reads xs from before the update");
+        ctx.update({ n: ctx.vars.nn + 1, nn: 5 });
+        ctx.assert(ctx.vars.n === 1 && ctx.vars.nn === 5, "nn is read by n, though n is a prefix of it");
+        ctx.update({ seen: add(ctx.vars.seen, 2), a: 10, b: ctx.vars.a });
+        ctx.assert(ctx.vars.seen.size === 2 && ctx.vars.a === 10 && ctx.vars.b === 2, "in place, direct and staged fields together");
 
         // Loops, block scoping, shadowing and early exits.
         let i = 0;
