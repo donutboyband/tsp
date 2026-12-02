@@ -105,6 +105,7 @@ pub fn lower(file: &str, src: &str) -> LowerOutput {
     m.collect(&ret.program);
     if m.diags.borrow().is_empty() {
         m.lower_bodies();
+        m.check_unused_ctx_fns();
     }
     let mut diagnostics = m.diags.take();
     // A named handler is lowered once per state that uses it; report each problem once.
@@ -196,6 +197,20 @@ struct TestDecl {
     asserts: Vec<(String, TsSpan)>,
 }
 
+/// A ctx helper lowered for one machine.
+struct HelperBody {
+    params: Vec<(String, Ty)>,
+    ret: Ty,
+    body: Body,
+}
+
+#[derive(Clone)]
+struct HelperSig {
+    /// The parameters after `ctx`.
+    params: Vec<(String, Ty)>,
+    ret: Ty,
+}
+
 struct FuncDecl<'a> {
     name: String,
     span: TsSpan,
@@ -236,6 +251,13 @@ struct Module<'a> {
     used_handlers: RefCell<HashSet<String>>,
     /// Events whose payload type was rejected.
     broken_events: HashSet<String>,
+    /// Signatures of ctx helpers (ctx functions that handlers call), resolved on first call.
+    helper_sigs: RefCell<HashMap<String, Option<HelperSig>>>,
+    /// (machine, helper) pairs: each gets its own P function inside that machine.
+    helper_uses: RefCell<std::collections::BTreeSet<(String, String)>>,
+    helper_bodies: HashMap<(String, String), HelperBody>,
+    /// Site markers that always stay: sends inside ctx helpers, whose caller's state varies.
+    forced_sites: RefCell<HashSet<usize>>,
     /// Aliases used as a machine's state-name type; they don't become P enums by themselves.
     state_aliases: HashSet<String>,
     consts: HashMap<String, (String, Ty)>,
@@ -332,6 +354,10 @@ impl<'a> Module<'a> {
             handler_fns: HashMap::new(),
             used_handlers: RefCell::new(HashSet::new()),
             broken_events: HashSet::new(),
+            helper_sigs: RefCell::new(HashMap::new()),
+            helper_uses: RefCell::new(Default::default()),
+            helper_bodies: HashMap::new(),
+            forced_sites: RefCell::new(HashSet::new()),
             state_aliases: HashSet::new(),
             consts: HashMap::new(),
             init_fields: RefCell::new(HashMap::new()),
@@ -826,24 +852,6 @@ impl<'a> Module<'a> {
                     v.name.clone()
                 };
             }
-        }
-        let mut unused: Vec<&&'a Function<'a>> = self
-            .handler_fns
-            .iter()
-            .filter(|(n, _)| !self.used_handlers.borrow().contains(*n))
-            .map(|(_, f)| f)
-            .collect();
-        unused.sort_by_key(|f| f.span.start);
-        for f in unused {
-            let name = f.id.as_ref().map(|i| i.name.as_str()).unwrap_or_default();
-            self.err(
-                Diagnostic::error(
-                    "tsp/handler",
-                    f.id.as_ref().map(|i| i.span).unwrap_or(f.span),
-                    format!("named handler `{name}` isn't used by any state"),
-                )
-                .help("a function whose first parameter is a ctx is a handler: reference it in a state, e.g. `on: { Ping: onPing }`, or delete it"),
-            );
         }
         self.check_names();
         self.check_references();
@@ -1754,6 +1762,85 @@ impl<'a> Module<'a> {
         }
     }
 
+    /// A function that takes a ctx must be a handler of some state or called by one.
+    fn check_unused_ctx_fns(&self) {
+        let called: HashSet<String> = self
+            .helper_uses
+            .borrow()
+            .iter()
+            .map(|(_, h)| h.clone())
+            .collect();
+        let mut unused: Vec<&&'a Function<'a>> = self
+            .handler_fns
+            .iter()
+            .filter(|(n, _)| !self.used_handlers.borrow().contains(*n) && !called.contains(*n))
+            .map(|(_, f)| f)
+            .collect();
+        unused.sort_by_key(|f| f.span.start);
+        for f in unused {
+            let name = f.id.as_ref().map(|i| i.name.as_str()).unwrap_or_default();
+            self.err(
+                Diagnostic::error(
+                    "tsp/handler",
+                    f.id.as_ref().map(|i| i.span).unwrap_or(f.span),
+                    format!("`{name}` takes a ctx, but no state uses it as a handler and no handler calls it"),
+                )
+                .help("use it in a state (`on: { Ping: onPing }`), call it from a handler (`broadcast(ctx, ...)`), or delete it"),
+            );
+        }
+    }
+
+    /// The parameters (after ctx) and result type of ctx helper `name`; reports problems once.
+    fn helper_sig(&self, name: &str) -> Option<HelperSig> {
+        if let Some(s) = self.helper_sigs.borrow().get(name) {
+            return s.clone();
+        }
+        let sig = self.resolve_helper_sig(name);
+        self.helper_sigs
+            .borrow_mut()
+            .insert(name.to_string(), sig.clone());
+        sig
+    }
+
+    fn resolve_helper_sig(&self, name: &str) -> Option<HelperSig> {
+        let f = *self.handler_fns.get(name)?;
+        if f.params.rest.is_some() {
+            self.err(Diagnostic::error(
+                "tsp/param",
+                f.params.span,
+                "rest parameters aren't supported",
+            ));
+            return None;
+        }
+        let mut params = Vec::new();
+        for p in f.params.items.iter().skip(1) {
+            let BindingPattern::BindingIdentifier(pid) = &p.pattern else {
+                self.err(Diagnostic::error(
+                    "tsp/param",
+                    p.span,
+                    "helper parameters must be plain names",
+                ));
+                return None;
+            };
+            let Some(ann) = &p.type_annotation else {
+                self.err(Diagnostic::error(
+                    "tsp/param",
+                    p.span,
+                    "helper parameters need a type annotation",
+                ));
+                return None;
+            };
+            let pname = pid.name.as_str().to_string();
+            let ty = self.resolve(&ann.type_annotation, &format!("{name}_{pname}"))?;
+            params.push((pname, ty));
+        }
+        let ret = match &f.return_type {
+            Some(r) => self.resolve(&r.type_annotation, &format!("{name}_result"))?,
+            None => Ty::Void,
+        };
+        Some(HelperSig { params, ret })
+    }
+
     fn known_event(&self, name: &str) -> bool {
         self.event(name).is_some() || self.broken_events.contains(name)
     }
@@ -1878,25 +1965,90 @@ impl<'a> Module<'a> {
                 init_bodies.insert(m.name.clone(), b);
             }
         }
-        // Keep a site marker only where one state sends the same event from several places.
+        // ctx helpers, once per machine that calls them (helpers may call more helpers).
+        let mut helper_bodies = HashMap::new();
+        loop {
+            let pending: Vec<(String, String)> = self
+                .helper_uses
+                .borrow()
+                .iter()
+                .filter(|k| !helper_bodies.contains_key(*k))
+                .cloned()
+                .collect();
+            if pending.is_empty() {
+                break;
+            }
+            for (mn, hn) in pending {
+                let lowered = self.lower_helper(&mn, &hn);
+                helper_bodies.insert((mn, hn), lowered);
+            }
+        }
+        // Keep a site marker only where one state sends the same event from several places,
+        // or inside a ctx helper.
         let keep: HashSet<String> = {
             let sites = self.sites.borrow();
+            let forced = self.forced_sites.borrow();
             self.site_list
                 .borrow()
                 .iter()
                 .enumerate()
-                .filter(|(_, (k, _))| sites.get(k).is_some_and(|v| v.len() > 1))
+                .filter(|(i, (k, _))| {
+                    forced.contains(i) || sites.get(k).is_some_and(|v| v.len() > 1)
+                })
                 .map(|(i, _)| format!("print \"{SITE_MARKER}{i}\";"))
                 .collect()
         };
-        for b in bodies.values_mut().chain(init_bodies.values_mut()) {
+        for b in bodies
+            .values_mut()
+            .chain(init_bodies.values_mut())
+            .chain(helper_bodies.values_mut().map(|h| &mut h.body))
+        {
             b.lines.retain(|l| {
                 !l.text.starts_with(&format!("print \"{SITE_MARKER}")) || keep.contains(&l.text)
             });
         }
         self.bodies = bodies;
         self.init_bodies = init_bodies;
+        self.helper_bodies = helper_bodies;
         self.func_bodies = func_bodies;
+    }
+
+    /// Ctx helper `hn` as a P function of machine `mn`.
+    fn lower_helper(&self, mn: &str, hn: &str) -> HelperBody {
+        let m = self.machine(mn).expect("helper caller is a machine");
+        let f = self.handler_fns[hn];
+        let sig = self
+            .helper_sig(hn)
+            .expect("called helpers have a signature");
+        let mut cx = FnCx::new(self, Some(m));
+        cx.in_helper = true;
+        cx.ret = Some(sig.ret.clone());
+        if let Some(BindingPattern::BindingIdentifier(id)) =
+            f.params.items.first().map(|p| &p.pattern)
+        {
+            cx.ctx_name = Some(id.name.as_str().to_string());
+        }
+        for (n, t) in &sig.params {
+            let pn = cx.fresh(n);
+            cx.bind(
+                n,
+                Binding {
+                    code: pn.clone(),
+                    ty: t.clone(),
+                    mutable: false,
+                },
+            );
+            cx.params.push((pn, t.clone()));
+        }
+        if let Some(body) = &f.body {
+            cx.stmts(&body.statements);
+        }
+        let params = cx.params.clone();
+        HelperBody {
+            params,
+            ret: sig.ret,
+            body: cx.finish(None),
+        }
     }
 
     fn lower_handler(
@@ -2182,6 +2334,40 @@ impl<'a> Module<'a> {
             for v in &m.vars {
                 w.line(1, format!("var {}: {};", v.pname, v.ty.p()), Some(v.span));
             }
+            let mut helpers: Vec<(&String, &HelperBody)> = self
+                .helper_bodies
+                .iter()
+                .filter(|((mn, _), _)| *mn == m.name)
+                .map(|((_, hn), v)| (hn, v))
+                .collect();
+            helpers.sort_by_key(|(hn, _)| self.handler_fns[hn.as_str()].span.start);
+            for (
+                hn,
+                HelperBody {
+                    params,
+                    ret,
+                    body: b,
+                },
+            ) in helpers
+            {
+                let params: Vec<String> = params
+                    .iter()
+                    .map(|(n, t)| format!("{n}: {}", t.p()))
+                    .collect();
+                let ret = if *ret == Ty::Void {
+                    String::new()
+                } else {
+                    format!(": {}", ret.p())
+                };
+                let span = self.handler_fns[hn.as_str()].span.into();
+                w.line(
+                    1,
+                    format!("fun {hn}({}){ret} {{", params.join(", ")),
+                    Some(span),
+                );
+                w.body(2, b);
+                w.line(1, "}".into(), None);
+            }
             let init = self.init_bodies.get(&m.name);
             if let Some(b) = init {
                 w.line(
@@ -2287,7 +2473,10 @@ impl<'a> Module<'a> {
                     .borrow()
                     .iter()
                     .enumerate()
-                    .filter(|(_, (k, _))| sites.get(k).is_some_and(|v| v.len() > 1))
+                    .filter(|(i, (k, _))| {
+                        self.forced_sites.borrow().contains(i)
+                            || sites.get(k).is_some_and(|v| v.len() > 1)
+                    })
                     .map(|(i, (_, sp))| (i as u32, *sp))
                     .collect()
             },
@@ -2424,6 +2613,8 @@ struct FnCx<'m, 'a> {
     failed: bool,
     /// The state whose handler is being lowered (None in helpers and the init state).
     state: Option<String>,
+    /// Lowering a ctx helper: a P function, which can't change state.
+    in_helper: bool,
 }
 
 impl<'m, 'a> FnCx<'m, 'a> {
@@ -2455,6 +2646,7 @@ impl<'m, 'a> FnCx<'m, 'a> {
             ret: None,
             loops: 0,
             state: None,
+            in_helper: false,
             failed: false,
             poisoned: HashSet::new(),
         }
@@ -2468,13 +2660,14 @@ impl<'m, 'a> FnCx<'m, 'a> {
     /// Records where a send/raise/announce happens, for trace locations, and emits a site
     /// marker before it. Markers stay only where a state has several sites for one event.
     fn site(&mut self, op: &str, event: &str, span: TsSpan) {
-        if let (Some(m), Some(st)) = (self.machine, &self.state) {
-            let key = (
-                m.name.clone(),
-                st.clone(),
-                op.to_string(),
-                event.to_string(),
-            );
+        // In a ctx helper the sender's state is the caller's, so the marker always stays.
+        let st = match &self.state {
+            Some(st) => Some(st.clone()),
+            None if self.in_helper => Some(String::new()),
+            None => None,
+        };
+        if let (Some(m), Some(st)) = (self.machine, st) {
+            let key = (m.name.clone(), st, op.to_string(), event.to_string());
             self.m
                 .sites
                 .borrow_mut()
@@ -2486,6 +2679,9 @@ impl<'m, 'a> FnCx<'m, 'a> {
                 list.push((key, span));
                 list.len() - 1
             };
+            if self.in_helper {
+                self.m.forced_sites.borrow_mut().insert(id);
+            }
             self.push(format!("print \"{SITE_MARKER}{id}\";"));
         }
     }
@@ -3258,6 +3454,17 @@ impl<'m, 'a> FnCx<'m, 'a> {
                     .help("a spec only observes events: it updates its vars, changes state and asserts"));
                 return;
             }
+            if self.in_helper && matches!(op.as_str(), "goto" | "raise" | "halt") {
+                self.err(
+                    Diagnostic::error(
+                        "tsp/helper",
+                        span,
+                        format!("ctx.{op} can't be used in a ctx helper: a P function can't change its machine's state"),
+                    )
+                    .help(format!("return a value and call ctx.{op} in the handler")),
+                );
+                return;
+            }
             match op.as_str() {
                 "send" => {
                     let Some(target) = c.arguments.first().and_then(arg_expr) else {
@@ -3333,6 +3540,18 @@ impl<'m, 'a> FnCx<'m, 'a> {
             return;
         }
         if let Some(name) = callee_ident(c) {
+            if self.m.handler_fns.contains_key(name) {
+                if let Some(pe) = self.call_helper(c, name) {
+                    if pe.ty == Ty::Void {
+                        self.push(format!("{};", pe.code));
+                    } else {
+                        // a helper may have effects, so its unused result is fine
+                        let t = self.tmp(pe.ty.clone());
+                        self.push(format!("{t} = {};", pe.code));
+                    }
+                }
+                return;
+            }
             if let Some(f) = self.m.func(name) {
                 let f_ret = f.ret.clone();
                 if let Some(pe) = self.call_func(c, name) {
@@ -3730,6 +3949,66 @@ impl<'m, 'a> FnCx<'m, 'a> {
             format!("({})", parts.join(", "))
         };
         Some(PE::new(format!("new {mname}({tuple})"), Ty::Machine))
+    }
+
+    /// A call of ctx helper `name`: `name(ctx, args...)` from a handler or another helper.
+    fn call_helper(&mut self, c: &'a CallExpression<'a>, name: &str) -> Option<PE> {
+        let span: TsSpan = c.span.into();
+        let Some(m) = self.machine else {
+            self.err(
+                Diagnostic::error(
+                    "tsp/helper",
+                    span,
+                    format!("`{name}` takes a ctx, so only handlers can call it"),
+                )
+                .help("pass values to pure helpers, and keep sends and var updates in handlers"),
+            );
+            return None;
+        };
+        let first_is_ctx = c
+            .arguments
+            .first()
+            .and_then(arg_expr)
+            .is_some_and(|a| matches!(strip_parens(a), Expression::Identifier(i) if Some(i.name.as_str()) == self.ctx_name.as_deref()));
+        if !first_is_ctx {
+            self.err(Diagnostic::error(
+                "tsp/helper",
+                span,
+                format!("pass this handler's ctx first: `{name}(ctx, ...)`"),
+            ));
+            return None;
+        }
+        let Some(sig) = self.m.helper_sig(name) else {
+            self.failed = true;
+            return None;
+        };
+        if c.arguments.len() != sig.params.len() + 1 {
+            self.err(Diagnostic::error(
+                "tsp/call",
+                span,
+                format!("`{name}` takes ctx and {} more arguments", sig.params.len()),
+            ));
+            return None;
+        }
+        let mut args = Vec::new();
+        for (a, (_, t)) in c.arguments.iter().skip(1).zip(&sig.params) {
+            let Some(e) = arg_expr(a) else {
+                self.err(Diagnostic::error(
+                    "tsp/call",
+                    a.span(),
+                    "spread arguments aren't supported",
+                ));
+                return None;
+            };
+            let pe = self.expr(e, Some(t))?;
+            self.check_fits(&pe, t, e.span().into());
+            args.push(pe.code);
+        }
+        self.m
+            .helper_uses
+            .borrow_mut()
+            .insert((m.name.clone(), name.to_string()));
+        Some(PE::new(format!("{name}({})", args.join(", ")), sig.ret))
     }
 
     fn call_func(&mut self, c: &'a CallExpression<'a>, name: &str) -> Option<PE> {
@@ -4341,6 +4620,18 @@ impl<'m, 'a> FnCx<'m, 'a> {
             };
         }
         if let Some(name) = callee_ident(c) {
+            if self.m.handler_fns.contains_key(name) {
+                let pe = self.call_helper(c, name)?;
+                if pe.ty == Ty::Void {
+                    self.err(Diagnostic::error(
+                        "tsp/call",
+                        span,
+                        format!("`{name}` returns nothing, so it can't be used as a value"),
+                    ));
+                    return None;
+                }
+                return Some(pe);
+            }
             if self.m.func(name).is_some() {
                 return self.call_func(c, name);
             }

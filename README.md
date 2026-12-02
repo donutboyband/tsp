@@ -16,7 +16,7 @@ model.ts ─► oxc ─► subset check + lowering ─► P source + line map �
 | Milestone | State |
 |---|---|
 | **M0** spike | Done. Hand-written P (`spikes/kyc.p`) and the TS port (`examples/kyc/kyc.ts`) both run through snappea. Deleting `"VerifyResult"` from `Rejected.ignore` reports `unhandled-event` at the TS `Rejected:` line, and restoring it passes. |
-| **M1** core subset | Done, including named handlers. Three self-checking semantics models exercise every construct (see Tests). 24 invalid models check the rejections. |
+| **M1** core subset | Done, including named handlers. Four self-checking semantics models exercise every construct (see Tests). 25 invalid models check the rejections. |
 | **M2** spans + output | Done: bug location, every trace step (sends at the exact `ctx.send` call that ran, handled events at their `on:` handler, state entries at the state), enum values printed by name, no generated-P location in any output, `--json` schema v1, exit codes 0/1/2/3. |
 | **M3** tutorials | ClientServer, TwoPhaseCommit, EspressoMachine and FailureDetector are ported (`examples/tutorials/`) and give upstream's results, including with upstream's injected fault. Raft is not ported (see Known gaps). |
 | **M4** liveness/perf | Liveness works: a run that ends in a hot state and a run that stays hot forever are both reported (`tests/liveness/`). `--workers N` runs parallel exploration. No benchmark against hand-written P yet. |
@@ -75,6 +75,31 @@ export const Server = machine(E)<ServerVars, ServerState>({
 the handler on an event with another payload, is a type error). tsp lowers it once per state
 that uses it. A function whose first parameter is a ctx and that no state uses is an error.
 
+## Ctx helpers
+
+A module-level function that takes a ctx first and is *called* from handlers is a ctx
+helper. It can send, announce, create machines, choose, assert, and read and update vars.
+Each machine that calls it gets its own P function. To share a helper across machines with
+different vars and states, type its ctx loosely:
+
+```ts
+function broadcast(ctx: MachineCtx<typeof E, {}, string>, to: ReadonlySet<MachineId>, n: number): number {
+  for (const p of to) {
+    ctx.send(p, "Ping", { n });
+  }
+  return to.size;
+}
+
+// in a handler:
+const sent = broadcast(ctx, ctx.vars.peers, 10);
+```
+
+A P function can't change its machine's state, so `ctx.goto`, `ctx.raise` and `ctx.halt`
+are errors inside a helper: return a value and act on it in the handler. Updates a helper
+makes are visible to the handler after the call. Trace steps for sends inside a helper
+point at the helper's `ctx.send`, whichever state called it. A function that takes a ctx
+but is neither a state's handler nor called by one is an error.
+
 ## P tutorials (M3)
 
 `examples/tutorials/` ports four of P's tutorials (MIT, attribution and license in each file
@@ -92,8 +117,9 @@ What the ports had to change, and why:
 
 - **`receive`** (a blocking wait inside a handler) becomes a state that handles the awaited
   events and defers the rest, which is what `receive` does.
-- **Helper functions that send** (`DoGlobalCommit`, `BroadcastToAllParticipants`) are
-  inlined, because only handlers get a `ctx`. Shared setup code is a named handler.
+- **Functions that send** (`DoGlobalCommit`, `PerformOperationOnCoffeeMaker`,
+  `UnReliableSend`) are ctx helpers. P's generic `fun f(e: event, payload: any)` becomes one
+  helper per event. Shared test setup is a named handler.
 - **Module substitution** (`AbstractBankServer -> BankServer`) becomes a driver per variant.
   Snap Pea requires each test's machines to be closed over what they create, so only the
   `new` differs between drivers.
@@ -124,7 +150,7 @@ What the ports had to change, and why:
 - **Semantics models** (`tests/semantics/*.ts`): self-checking models whose `ctx.assert`s
   state what the TS means (integer division, enums, spread, collection helpers, short
   circuits, update order, loops, shadowing, raise, defer, exit, init fields, choose, named
-  handlers). They
+  handlers, ctx helpers). They
   must pass. Then *each* assert is negated in turn, and the checker must report a bug at
   exactly that line with no generated-P location in the output. This catches lowering that
   produces P with different meaning.
@@ -133,7 +159,7 @@ What the ports had to change, and why:
   `UPDATE=1 cargo test`.
 - **End-to-end** (`tests/check.rs`): the KYC bug with 1 and 4 workers, spec assertion
   locations, JSON shape, enum names in trace payloads, the exact send site when a state has
-  several, and liveness (`tests/liveness/retry.ts`: passes with retries; without them the run
+  several or the send is inside a ctx helper, and liveness (`tests/liveness/retry.ts`: passes with retries; without them the run
   ends hot; with a network that always drops it stays hot forever).
 - **Tutorials** (`tests/tutorials.rs`): the M3 results in the table above.
 - **CLI contract** (`tests/cli.rs`): exit codes, JSON on stdout for bugs and errors, files
@@ -170,9 +196,9 @@ without a location. CI runs it on the repo and the TypeScript lib files.
 - **Names**: P's reserved words come from snappea's lexer (`ty.rs`). A machine, state,
   event, test, function or object field with a reserved name (`state` is a common one) is
   an error. Vars and locals that collide with P names are renamed silently.
-- **Exact send sites**: when one state sends the same event from several places, tsp puts a
-  hidden `print "@tsp-site N";` before each of those sends. The trace uses it to name the
-  call that ran, and hides it. States with one send per event get no markers.
+- **Exact send sites**: when one state sends the same event from several places, or a send
+  is inside a ctx helper, tsp puts a hidden `print "@tsp-site N";` before it. The trace uses
+  it to name the call that ran, and hides it. Other sends get no markers.
 - **`ctx.halt()`** is P's `raise halt`: the machine stops, and later events to it are
   dropped. Like `goto`, it ends the handler.
 - **`Math.trunc(a / b)`** on ints is `a / b`, since int division already truncates.
@@ -181,10 +207,10 @@ without a location. CI runs it on the repo and the TypeScript lib files.
 
 ## Known gaps and next steps
 
-1. **Helpers that take a ctx.** Every tutorial port had to inline functions that send
-   events. This is also what blocks a Raft port: about 1,500 lines of P, much of it machine
-   functions that send, plus `any` payloads. Lowering a ctx-taking helper as a P machine
-   function (one copy per machine that calls it) would make Raft practical.
+1. **Raft** (M3) isn't ported yet. With ctx helpers it is practical: 19 of its 21 server
+   functions only send, announce or create machines; `becomeFollower` and `reset` end in a
+   `goto` that moves to their callers; `broadcastRequest(e: event, payload: any)` becomes
+   one helper per event. It is about 1,500 lines of P.
 2. Optional objects (`T | null` for non-machine `T`), and P's `any`.
 3. A benchmark against hand-written P (M4).
 4. Report "proved" when the auto strategy's exhaustive search finishes, as `snappea check`

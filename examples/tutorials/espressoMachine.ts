@@ -2,11 +2,11 @@
 // Copyright (c) 2015 P Developers, MIT License (see LICENSE-P.txt). Changes from upstream:
 // - Each blocking `receive` is a state that waits for the events it names and defers the
 //   others, which is what `receive` does.
-// - Helpers that send (PerformOperationOnCoffeeMaker, ...) are inlined.
+// - PerformOperationOnCoffeeMaker is a ctx helper shared by both users.
 // - Events whose payload was a bare value carry an object.
 // Upstream's results, which `tests/tutorials.rs` checks: tcSaneUserUsingCoffeeMachine and
 // tcCrazyUserUsingCoffeeMachine pass.
-import { events, machine, spec, test, type MachineId } from "tsp";
+import { events, machine, spec, test, type MachineCtx, type MachineId } from "tsp";
 
 type CoffeeMakerState = "NotWarmedUp" | "Ready" | "NoBeansError" | "NoWaterError";
 
@@ -276,6 +276,28 @@ export const EspressoMachineModesOfOperation = spec(E)({
 
 // ---- Users (test harness) -------------------------------------------------------------
 
+type CoffeeMakerOperation = "CM_PressEspressoButton" | "CM_PressSteamerButton" | "CM_PressResetButton" | "CM_ClearGrounds";
+
+function performOperationOnCoffeeMaker(
+  ctx: MachineCtx<typeof E, {}, string>,
+  coffeeMakerCP: MachineId,
+  op: CoffeeMakerOperation,
+) {
+  if (op === "CM_PressEspressoButton") {
+    ctx.send(coffeeMakerCP, "eEspressoButtonPressed");
+  } else if (op === "CM_PressSteamerButton") {
+    ctx.send(coffeeMakerCP, "eSteamerButtonOn");
+    // wait a while, then release the button
+    ctx.send(coffeeMakerCP, "eSteamerButtonOff");
+  } else if (op === "CM_ClearGrounds") {
+    ctx.send(coffeeMakerCP, "eOpenGroundsDoor");
+    // empty the grounds and close the door
+    ctx.send(coffeeMakerCP, "eCloseGroundsDoor");
+  } else {
+    ctx.send(coffeeMakerCP, "eResetCoffeeMaker");
+  }
+}
+
 // Makes two cups, resetting the machine after an error, then clears the grounds.
 export const SaneUser = machine(E)({
   vars: { coffeeMakerPanel: null as MachineId | null, cups: 2 },
@@ -292,9 +314,7 @@ export const SaneUser = machine(E)({
         if (ctx.vars.cups > 0) {
           ctx.goto("WaitForCoffeeMakerToBeReady");
         }
-        // CM_ClearGrounds
-        ctx.send(ctx.vars.coffeeMakerPanel!, "eOpenGroundsDoor");
-        ctx.send(ctx.vars.coffeeMakerPanel!, "eCloseGroundsDoor");
+        performOperationOnCoffeeMaker(ctx, ctx.vars.coffeeMakerPanel!, "CM_ClearGrounds");
         ctx.halt();
       },
     },
@@ -302,7 +322,7 @@ export const SaneUser = machine(E)({
     WaitForCoffeeMakerToBeReady: {
       on: {
         eCoffeeMakerReady: (ctx) => {
-          ctx.send(ctx.vars.coffeeMakerPanel!, "eEspressoButtonPressed");
+          performOperationOnCoffeeMaker(ctx, ctx.vars.coffeeMakerPanel!, "CM_PressEspressoButton");
           ctx.goto("WaitForEspresso");
         },
         eCoffeeMakerError: (ctx) => ctx.halt(),
@@ -317,7 +337,7 @@ export const SaneUser = machine(E)({
           ctx.goto("LetsMakeCoffee");
         },
         eCoffeeMakerError: (ctx) => {
-          ctx.send(ctx.vars.coffeeMakerPanel!, "eResetCoffeeMaker");
+          performOperationOnCoffeeMaker(ctx, ctx.vars.coffeeMakerPanel!, "CM_PressResetButton");
           ctx.goto("LetsMakeCoffee");
         },
       },
@@ -337,15 +357,10 @@ export const CrazyUser = machine(E)({
         ctx.send(panel, "eCoffeeMachineUser", { user: ctx.self });
         while (ctx.vars.numOperations > 0) {
           // PickRandomOperationToPerform (upstream's choose(3) never picks CM_ClearGrounds)
-          const op = ctx.choose(3);
-          if (op === 0) {
-            ctx.send(panel, "eEspressoButtonPressed");
-          } else if (op === 1) {
-            ctx.send(panel, "eSteamerButtonOn");
-            ctx.send(panel, "eSteamerButtonOff");
-          } else {
-            ctx.send(panel, "eResetCoffeeMaker");
-          }
+          const i = ctx.choose(3);
+          const op: CoffeeMakerOperation =
+            i === 0 ? "CM_PressEspressoButton" : i === 1 ? "CM_PressSteamerButton" : "CM_PressResetButton";
+          performOperationOnCoffeeMaker(ctx, panel, op);
           ctx.update({ numOperations: ctx.vars.numOperations - 1 });
         }
       },

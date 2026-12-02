@@ -3,8 +3,9 @@
 // Copyright (c) 2015 P Developers, MIT License (see LICENSE-P.txt). Changes from upstream:
 // - Events whose payload was a bare int (eCommitTrans, eAbortTrans, ...) carry an object.
 // - The client's blocking `receive` is a state that waits for the read response.
-// - Coordinator helpers that send (DoGlobalCommit, DoGlobalAbort, Broadcast...) are inlined:
-//   only handlers can use ctx. The shared test setup is a named handler.
+// - Coordinator functions (DoGlobalCommit, DoGlobalAbort, BroadcastToAllParticipants) are ctx
+//   helpers. P's `event`/`any` broadcast becomes one broadcast per event. The shared test
+//   setup is a named handler.
 // Upstream's results, which `tests/tutorials.rs` checks: tcSingleClientNoFailure passes,
 // tcMultipleClientsNoFailure fails ("Record read is not same as what was written": another
 // client can overwrite the key between the write and the read), and
@@ -101,17 +102,50 @@ export const FailureInjector = machine(E)({
 
 // ---- Coordinator ----------------------------------------------------------------------
 
+type CoordinatorVars = {
+  participants: ReadonlySet<MachineId>;
+  // the write transaction being served
+  currentClient: MachineId | null;
+  currentTrans: Trans;
+  // previously seen transaction ids
+  seenTransIds: ReadonlySet<number>;
+  timer: MachineId | null;
+  countPrepareResponses: number;
+};
+type CoordinatorState = "Init" | "WaitForTransactions" | "WaitForPrepareResponses";
+type CoordinatorCtx = MachineCtx<typeof E, CoordinatorVars, CoordinatorState>;
+
+function doGlobalAbort(ctx: CoordinatorCtx, respStatus: TransStatus) {
+  // ask every participant to abort, and fail the transaction
+  const transId = ctx.vars.currentTrans.transId;
+  for (const p of ctx.vars.participants) {
+    ctx.send(p, "eAbortTrans", { transId });
+  }
+  ctx.send(ctx.vars.currentClient!, "eWriteTransResp", { transId, status: respStatus });
+  if (respStatus !== "TIMEOUT") {
+    ctx.send(ctx.vars.timer!, "eCancelTimer");
+  }
+}
+
+function doGlobalCommit(ctx: CoordinatorCtx) {
+  // ask every participant to commit, and answer the client
+  const transId = ctx.vars.currentTrans.transId;
+  for (const p of ctx.vars.participants) {
+    ctx.send(p, "eCommitTrans", { transId });
+  }
+  ctx.send(ctx.vars.currentClient!, "eWriteTransResp", { transId, status: "SUCCESS" });
+  ctx.send(ctx.vars.timer!, "eCancelTimer");
+}
+
 // Serves write transactions one at a time: prepare at every participant, then commit if all
 // agree, else abort. A timeout aborts too. Reads go to a participant the checker picks.
-export const Coordinator = machine(E)({
+export const Coordinator = machine(E)<CoordinatorVars, CoordinatorState>({
   vars: {
-    participants: new Set<MachineId>() as ReadonlySet<MachineId>,
-    // the write transaction being served
-    currentClient: null as MachineId | null,
-    currentTrans: { key: "", val: 0, transId: 0 } as Trans,
-    // previously seen transaction ids
-    seenTransIds: new Set<number>() as ReadonlySet<number>,
-    timer: null as MachineId | null,
+    participants: new Set(),
+    currentClient: null,
+    currentTrans: { key: "", val: 0, transId: 0 },
+    seenTransIds: new Set(),
+    timer: null,
     countPrepareResponses: 0,
   },
   initial: "Init",
@@ -157,36 +191,20 @@ export const Coordinator = machine(E)({
         ePrepareResp: (ctx, resp) => {
           // only responses for the current transaction count
           if (ctx.vars.currentTrans.transId === resp.transId) {
-            const transId = ctx.vars.currentTrans.transId;
             if (resp.status === "SUCCESS") {
               ctx.update({ countPrepareResponses: ctx.vars.countPrepareResponses + 1 });
               if (ctx.vars.countPrepareResponses === ctx.vars.participants.size) {
-                // DoGlobalCommit
-                for (const p of ctx.vars.participants) {
-                  ctx.send(p, "eCommitTrans", { transId });
-                }
-                ctx.send(ctx.vars.currentClient!, "eWriteTransResp", { transId, status: "SUCCESS" });
-                ctx.send(ctx.vars.timer!, "eCancelTimer");
+                doGlobalCommit(ctx);
                 ctx.goto("WaitForTransactions");
               }
             } else {
-              // DoGlobalAbort(ERROR)
-              for (const p of ctx.vars.participants) {
-                ctx.send(p, "eAbortTrans", { transId });
-              }
-              ctx.send(ctx.vars.currentClient!, "eWriteTransResp", { transId, status: "ERROR" });
-              ctx.send(ctx.vars.timer!, "eCancelTimer");
+              doGlobalAbort(ctx, "ERROR");
               ctx.goto("WaitForTransactions");
             }
           }
         },
         eTimeOut: (ctx) => {
-          // DoGlobalAbort(TIMEOUT)
-          const transId = ctx.vars.currentTrans.transId;
-          for (const p of ctx.vars.participants) {
-            ctx.send(p, "eAbortTrans", { transId });
-          }
-          ctx.send(ctx.vars.currentClient!, "eWriteTransResp", { transId, status: "TIMEOUT" });
+          doGlobalAbort(ctx, "TIMEOUT");
           ctx.goto("WaitForTransactions");
         },
         eReadTransReq: (ctx, rTrans) => {

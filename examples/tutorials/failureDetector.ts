@@ -2,12 +2,13 @@
 // with Tutorial/Common/Timer and Tutorial/Common/FailureInjector).
 // Copyright (c) 2015 P Developers, MIT License (see LICENSE-P.txt). Changes from upstream:
 // - Events whose payload was a bare set or machine carry an object.
-// - Helpers that send (UnReliableBroadCast, ...) are inlined: only handlers can use ctx.
+// - UnReliableSend is a ctx helper, shared by the detector and the nodes. The detector's
+//   functions are written as loops in its handlers.
 // Upstream's result, which `tests/tutorials.rs` checks: tcTest_FailureDetector reports a
 // liveness bug in ReliableFailureDetector's hot state NodesShutDownButNotDetected. Pongs
 // travel over an unreliable network, so a live node can be marked down while a halted one
 // is waiting to be noticed, and the timer may keep the detector cycling.
-import { events, machine, spec, test, add, remove, type MachineId } from "tsp";
+import { events, machine, spec, test, add, remove, type MachineCtx, type MachineId } from "tsp";
 
 export const E = events<{
   ePing: { fd: MachineId; trial: number };
@@ -83,17 +84,26 @@ export const FailureInjector = machine(E)({
 
 // ---- Failure detector -----------------------------------------------------------------
 
+// Tutorial/Common/FailureInjector's UnReliableSend: the network may drop the message.
+function unReliableSendPing(ctx: MachineCtx<typeof E, {}, string>, target: MachineId, fd: MachineId, trial: number) {
+  if (ctx.chooseBool()) {
+    ctx.send(target, "ePing", { fd, trial });
+  }
+}
+
+function unReliableSendPong(ctx: MachineCtx<typeof E, {}, string>, target: MachineId, node: MachineId, trial: number) {
+  if (ctx.chooseBool()) {
+    ctx.send(target, "ePong", { node, trial });
+  }
+}
+
 // Answers each ping with a pong, over an unreliable network.
 export const Node = machine(E)({
   initial: "WaitForPing",
   states: {
     WaitForPing: {
       on: {
-        ePing: (ctx, req) => {
-          if (ctx.chooseBool()) {
-            ctx.send(req.fd, "ePong", { node: ctx.self, trial: req.trial });
-          }
-        },
+        ePing: (ctx, req) => unReliableSendPong(ctx, req.fd, ctx.self, req.trial),
         eShutDown: (ctx) => ctx.halt(),
       },
     },
@@ -148,9 +158,7 @@ export const FailureDetector = machine(E)({
         // ping the nodes that haven't answered, over the unreliable network
         for (const n of ctx.vars.nodes) {
           if (ctx.vars.alive.has(n) && !ctx.vars.respInCurrRound.has(n)) {
-            if (ctx.chooseBool()) {
-              ctx.send(n, "ePing", { fd: ctx.self, trial: ctx.vars.attempts });
-            }
+            unReliableSendPing(ctx, n, ctx.self, ctx.vars.attempts);
           }
         }
         ctx.send(ctx.vars.timer!, "eStartTimer");

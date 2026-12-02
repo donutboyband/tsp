@@ -325,3 +325,47 @@ fn liveness_bug_when_a_run_stays_hot_forever() {
     assert_eq!(b.kind, "liveness");
     assert_eq!(b.state.as_deref(), Some("Waiting"));
 }
+
+/// A send inside a ctx helper is located at the helper's `ctx.send`, whichever state called it.
+#[test]
+fn trace_locates_sends_inside_ctx_helpers() {
+    let src = r#"import { events, machine, test, type MachineCtx, type MachineId } from "tsp";
+export const E = events<{ Go: { n: number } }>();
+type S = "One" | "Two";
+function go(ctx: MachineCtx<typeof E, { b: MachineId | null }, S>, n: number) {
+  ctx.send(ctx.vars.b!, "Go", { n }); // helper send
+}
+export const B = machine(E)({
+  initial: "Wait",
+  states: { Wait: { on: { Go: (ctx, e) => ctx.assert(e.n !== 2, "n is not 2") } } },
+});
+export const A = machine(E)<{ b: MachineId | null }, S>({
+  vars: { b: null },
+  initial: "One",
+  states: {
+    One: {
+      entry: (ctx) => {
+        ctx.update({ b: ctx.new(B) });
+        go(ctx, 1);
+        ctx.goto("Two");
+      },
+    },
+    Two: { entry: (ctx) => go(ctx, 2) },
+  },
+});
+export const tc = test({ main: A, machines: [A, B] });
+"#;
+    let r = run(src, 1);
+    let Status::Bug(b) = &r.status else {
+        panic!("expected a bug, got {r:?}")
+    };
+    let sends: Vec<_> = b.trace.iter().filter(|s| s.kind == "send").collect();
+    assert_eq!(sends.len(), 2, "{:?}", b.trace);
+    for s in sends {
+        assert_eq!(
+            s.location.as_ref().unwrap().line,
+            line_of(src, "// helper send")
+        );
+        assert_eq!(s.machine.as_deref().map(|m| m.starts_with('A')), Some(true));
+    }
+}
