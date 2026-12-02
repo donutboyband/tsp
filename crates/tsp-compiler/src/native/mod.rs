@@ -1,6 +1,7 @@
 //! A native checker: runs the lowered program directly, without P or Snap Pea.
 //!
-//! `code` resolves the [`crate::ir::Program`] into indexed code, `run` executes one
+//! `code` resolves the [`crate::ir::Program`] into indexed code, `compile` turns its
+//! bodies into closures, `run` executes one
 //! schedule of a test with a seeded random scheduler, and `check` here runs many schedules
 //! (across worker threads) and replays the first buggy one to record its trace. Results use
 //! the same [`CheckReport`] as the Snap Pea path, so reports print the same way.
@@ -8,6 +9,7 @@
 //! It is an experiment: Snap Pea stays the default checker and the reference for semantics.
 
 pub mod code;
+pub mod compile;
 pub mod run;
 pub mod value;
 

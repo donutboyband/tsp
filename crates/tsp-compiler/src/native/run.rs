@@ -10,7 +10,7 @@ use std::rc::Rc;
 
 use serde_json::Value as Json;
 
-use super::code::{Body, Code, Handler, Ix, Piece, Place, Test, E, K, S};
+use super::code::{Body, Code, Handler, Ix, Piece, Test};
 use super::value::{display, Value};
 use crate::diag::TsSpan;
 use crate::ir::BinOp;
@@ -40,7 +40,7 @@ impl Rng {
 }
 
 #[derive(Debug, Clone)]
-struct Ev {
+pub(super) struct Ev {
     id: Ix,
     payload: Value,
 }
@@ -90,7 +90,7 @@ struct Mon {
 }
 
 #[derive(Clone, Copy)]
-enum Actor {
+pub(super) enum Actor {
     Machine(usize),
     Monitor(usize),
     /// A module-level function: no vars, no machine.
@@ -194,17 +194,17 @@ pub struct Limits {
 }
 
 /// A bug was found (it is in `Runtime::bug`).
-struct Stop;
+pub(super) struct Stop;
 
-type R<T> = Result<T, Stop>;
+pub(super) type R<T> = Result<T, Stop>;
 
-enum Trans {
+pub(super) enum Trans {
     Goto(Ix),
     Raise(Ev),
     Halt,
 }
 
-enum Flow {
+pub(super) enum Flow {
     Next,
     Break,
     Continue,
@@ -213,14 +213,14 @@ enum Flow {
 }
 
 /// A step along an assignment's path.
-enum PathStep {
+pub(super) enum PathStep {
     Field(Ix),
     Seq(Value),
     Map(Value),
 }
 
 pub struct Runtime<'c> {
-    code: &'c Code,
+    pub(super) code: &'c Code,
     machines: Vec<Mach>,
     monitors: Vec<Mon>,
     rng: Rng,
@@ -272,7 +272,7 @@ impl<'c> Runtime<'c> {
     }
 
     /// A random bool, skewed 7:1 if the schedule is.
-    fn choose_bool(&mut self) -> bool {
+    pub(super) fn choose_bool(&mut self) -> bool {
         match self.skew {
             None => self.rng.below(2) == 1,
             Some(false) => self.rng.below(8) != 0,
@@ -322,7 +322,7 @@ impl<'c> Runtime<'c> {
         }
     }
 
-    fn state_of(&self, a: Actor) -> Option<(Ix, Ix)> {
+    pub(super) fn state_of(&self, a: Actor) -> Option<(Ix, Ix)> {
         match a {
             Actor::Machine(m) => Some((self.machines[m].decl, self.machines[m].state)),
             Actor::Monitor(i) => Some((self.monitors[i].decl, self.monitors[i].state)),
@@ -420,13 +420,18 @@ impl<'c> Runtime<'c> {
         Stop
     }
 
-    fn error(&mut self, a: Actor, span: Option<TsSpan>, message: impl Into<String>) -> Stop {
+    pub(super) fn error(
+        &mut self,
+        a: Actor,
+        span: Option<TsSpan>,
+        message: impl Into<String>,
+    ) -> Stop {
         self.fail("error", message.into(), a, span)
     }
 
     // ---- values ----------------------------------------------------------------------
 
-    fn vars(&mut self, a: Actor) -> &mut Vec<Value> {
+    pub(super) fn vars(&mut self, a: Actor) -> &mut Vec<Value> {
         match a {
             Actor::Machine(m) => &mut self.machines[m].vars,
             Actor::Monitor(i) => &mut self.monitors[i].vars,
@@ -434,7 +439,7 @@ impl<'c> Runtime<'c> {
         }
     }
 
-    fn vars_ref(&self, a: Actor) -> Option<&Vec<Value>> {
+    pub(super) fn vars_ref(&self, a: Actor) -> Option<&Vec<Value>> {
         match a {
             Actor::Machine(m) => Some(&self.machines[m].vars),
             Actor::Monitor(i) => Some(&self.monitors[i].vars),
@@ -442,229 +447,14 @@ impl<'c> Runtime<'c> {
         }
     }
 
-    /// The value of `e` without copying, when it names one already stored: a local, a
-    /// var, or a field or element of one (with a key that is itself such a value).
-    /// `None` when it isn't, or on any error, which `eval` then reports.
-    fn peek<'v>(&'v self, a: Actor, f: &'v [Value], e: &'v E) -> Option<&'v Value> {
-        match e {
-            E::Const(v) => Some(v),
-            E::Local(i) => f.get(*i as usize),
-            E::Var(i) => self.vars_ref(a)?.get(*i as usize),
-            E::Field(x, i) => match self.peek(a, f, x)? {
-                Value::Tuple(t) => t.get(*i as usize),
-                _ => None,
-            },
-            E::Index(x, k, _) => match (self.peek(a, f, x)?, self.peek(a, f, k)?) {
-                (Value::Seq(s), Value::Int(i)) => s.get(usize::try_from(*i).ok()?),
-                (Value::Map(m), k) => m.get(k),
-                _ => None,
-            },
-            _ => None,
-        }
-    }
-
-    fn eval(&mut self, a: Actor, f: &mut Vec<Value>, e: &E, sp: Option<TsSpan>) -> R<Value> {
-        if let E::Field(..) | E::Index(..) = e {
-            if let Some(v) = self.peek(a, f, e) {
-                return Ok(v.clone());
-            }
-        }
-        Ok(match e {
-            E::Const(v) => v.clone(),
-            E::Local(i) => f[*i as usize].clone(),
-            E::Var(i) => self.vars(a)[*i as usize].clone(),
-            E::This => match a {
-                Actor::Machine(m) => Value::Machine(m as u32 + 1),
-                _ => Value::Null,
-            },
-            E::Nondet => Value::Bool(self.choose_bool()),
-            E::Choose(x) => {
-                let v = self.eval(a, f, x, sp)?;
-                let n = match &v {
-                    Value::Int(n) => (*n).max(0) as usize,
-                    Value::Seq(s) => s.len(),
-                    Value::Set(s) => s.len(),
-                    Value::Map(m) => m.len(),
-                    _ => 0,
-                };
-                if n == 0 {
-                    return Err(self.error(
-                        a,
-                        sp,
-                        "choose from nothing (an empty collection or 0)",
-                    ));
-                }
-                let i = self.choose_below(n);
-                match v {
-                    Value::Int(_) => Value::Int(i as i64),
-                    Value::Seq(s) => s[i].clone(),
-                    Value::Set(s) => s.iter().nth(i).cloned().unwrap_or(Value::Null),
-                    Value::Map(m) => m.keys().nth(i).cloned().unwrap_or(Value::Null),
-                    _ => Value::Null,
-                }
-            }
-            E::Field(x, i) => match self.eval(a, f, x, sp)? {
-                Value::Tuple(t) => t[*i as usize].clone(),
-                _ => return Err(self.error(a, sp, "field of a non-tuple")),
-            },
-            E::Index(x, k, _) => {
-                let c = self.eval(a, f, x, sp)?;
-                let k = self.eval(a, f, k, sp)?;
-                match (&c, &k) {
-                    (Value::Seq(s), Value::Int(i)) => {
-                        match usize::try_from(*i).ok().and_then(|i| s.get(i)) {
-                            Some(v) => v.clone(),
-                            None => {
-                                return Err(self.error(
-                                    a,
-                                    sp,
-                                    format!("index {i} is out of range (size {})", s.len()),
-                                ))
-                            }
-                        }
-                    }
-                    (Value::Map(m), k) => match m.get(k) {
-                        Some(v) => v.clone(),
-                        None => {
-                            let mut key = String::new();
-                            let names = |id| self.machine_name(id);
-                            display(k, &mut key, &names);
-                            return Err(self.error(a, sp, format!("key {key} is not in the map")));
-                        }
-                    },
-                    _ => return Err(self.error(a, sp, "index of a non-collection")),
-                }
-            }
-            E::Tuple(es) => {
-                let mut vs = Vec::with_capacity(es.len());
-                for x in es {
-                    vs.push(self.eval(a, f, x, sp)?);
-                }
-                Value::Tuple(Rc::new(vs))
-            }
-            E::Not(x) => Value::Bool(!self.eval(a, f, x, sp)?.as_bool()),
-            E::Neg(x) => match self.eval(a, f, x, sp)? {
-                Value::Int(i) => Value::Int(i.wrapping_neg()),
-                Value::Float(v) => Value::Float(-v),
-                _ => return Err(self.error(a, sp, "negating a non-number")),
-            },
-            E::Bin(
-                op @ (BinOp::Eq | BinOp::Ne | BinOp::Lt | BinOp::Le | BinOp::Gt | BinOp::Ge),
-                l,
-                r,
-            ) if self.peek(a, f, l).is_some() && self.peek(a, f, r).is_some() => {
-                let (l, r) = (self.peek(a, f, l).unwrap(), self.peek(a, f, r).unwrap());
-                Value::Bool(match op {
-                    BinOp::Eq => l == r,
-                    BinOp::Ne => l != r,
-                    BinOp::Lt => l < r,
-                    BinOp::Le => l <= r,
-                    BinOp::Gt => l > r,
-                    _ => l >= r,
-                })
-            }
-            E::Bin(op, l, r) => {
-                let l = self.eval(a, f, l, sp)?;
-                match op {
-                    BinOp::And if !l.as_bool() => return Ok(Value::Bool(false)),
-                    BinOp::Or if l.as_bool() => return Ok(Value::Bool(true)),
-                    BinOp::And | BinOp::Or => return self.eval(a, f, r, sp),
-                    _ => {}
-                }
-                let r = self.eval(a, f, r, sp)?;
-                self.binary(*op, l, r, a, sp)?
-            }
-            E::In(x, c) => {
-                let has = |x: &Value, c: &Value| match c {
-                    Value::Seq(s) => s.contains(x),
-                    Value::Set(s) => s.contains(x),
-                    Value::Map(m) => m.contains_key(x),
-                    _ => false,
-                };
-                if let (Some(x), Some(c)) = (self.peek(a, f, x), self.peek(a, f, c)) {
-                    return Ok(Value::Bool(has(x, c)));
-                }
-                let x = self.eval(a, f, x, sp)?;
-                if let Some(c) = self.peek(a, f, c) {
-                    return Ok(Value::Bool(has(&x, c)));
-                }
-                let c = self.eval(a, f, c, sp)?;
-                Value::Bool(has(&x, &c))
-            }
-            E::Size(x) => {
-                let size = |v: &Value| match v {
-                    Value::Seq(s) => s.len(),
-                    Value::Set(s) => s.len(),
-                    Value::Map(m) => m.len(),
-                    Value::Str(s) => s.chars().count(),
-                    _ => 0,
-                } as i64;
-                match self.peek(a, f, x) {
-                    Some(v) => Value::Int(size(v)),
-                    None => Value::Int(size(&self.eval(a, f, x, sp)?)),
-                }
-            }
-            E::Keys(x) => match self.eval(a, f, x, sp)? {
-                Value::Map(m) => Value::Seq(Rc::new(m.keys().cloned().collect())),
-                _ => Value::Seq(Rc::default()),
-            },
-            E::Values(x) => match self.eval(a, f, x, sp)? {
-                Value::Map(m) => Value::Seq(Rc::new(m.values().cloned().collect())),
-                _ => Value::Seq(Rc::default()),
-            },
-            E::Format(pieces, args) => {
-                let mut vs = Vec::with_capacity(args.len());
-                for x in args {
-                    vs.push(self.eval(a, f, x, sp)?);
-                }
-                let mut out = String::new();
-                let names = |id| self.machine_name(id);
-                for p in pieces.iter() {
-                    match p {
-                        Piece::Text(t) => out.push_str(t),
-                        Piece::Arg(i) => {
-                            if let Some(v) = vs.get(*i) {
-                                display(v, &mut out, &names);
-                            }
-                        }
-                    }
-                }
-                Value::Str(out.into())
-            }
-            E::EnumName(en, x) => match self.eval(a, f, x, sp)? {
-                Value::Enum(_, i) => Value::Str(
-                    self.code.enums[*en as usize]
-                        .1
-                        .get(i as usize)
-                        .map(|s| s.as_str())
-                        .unwrap_or("")
-                        .into(),
-                ),
-                _ => Value::Str("".into()),
-            },
-            E::CallHelper(i, args) => {
-                let Some((decl, _)) = self.state_of(a) else {
-                    return Err(self.error(a, sp, "a ctx helper outside a machine"));
-                };
-                let code = self.code;
-                let body = &code.machines[decl as usize].helpers[*i as usize].body;
-                self.call(a, f, body, args, a, sp)?
-            }
-            E::CallFun(i, args) => {
-                let code = self.code;
-                self.call(a, f, &code.funs[*i as usize].body, args, Actor::Pure, sp)?
-            }
-            E::New(decl, init) => {
-                let payload = match init {
-                    Some(x) => self.eval(a, f, x, sp)?,
-                    None => Value::Null,
-                };
-                self.create(*decl, payload, a)
-            }
-        })
-    }
-
-    fn binary(&mut self, op: BinOp, l: Value, r: Value, a: Actor, sp: Option<TsSpan>) -> R<Value> {
+    pub(super) fn binary(
+        &mut self,
+        op: BinOp,
+        l: Value,
+        r: Value,
+        a: Actor,
+        sp: Option<TsSpan>,
+    ) -> R<Value> {
         use Value::{Bool, Float, Int};
         Ok(match (op, &l, &r) {
             (BinOp::Eq, ..) => Bool(l == r),
@@ -691,98 +481,112 @@ impl<'c> Runtime<'c> {
     }
 
     /// A frame for `body`, its slots at their initial values.
-    fn frame(&mut self, body: &Body) -> Vec<Value> {
+    pub(super) fn frame(&mut self, body: &Body) -> Vec<Value> {
         let mut f = self.frames.pop().unwrap_or_default();
         f.extend_from_slice(&body.init);
         f
     }
 
-    fn release(&mut self, mut f: Vec<Value>) {
+    pub(super) fn release(&mut self, mut f: Vec<Value>) {
         f.clear();
         self.frames.push(f);
     }
 
-    /// Runs `body` with `args` (evaluated in the caller's frame `f`) in its first slots;
-    /// its result, or null.
-    fn call(
-        &mut self,
-        a: Actor,
-        f: &mut Vec<Value>,
-        body: &Body,
-        args: &[E],
-        callee: Actor,
-        sp: Option<TsSpan>,
-    ) -> R<Value> {
-        let mut frame = self.frame(body);
-        for (i, x) in args.iter().enumerate() {
-            frame[i] = self.eval(a, f, x, sp)?;
-        }
-        let flow = self.block(callee, &mut frame, &body.stmts)?;
-        self.release(frame);
-        match flow {
-            Flow::Return(v) => Ok(v),
-            _ => Ok(Value::Null),
-        }
-    }
-
     // ---- statements ------------------------------------------------------------------
 
-    fn block(&mut self, a: Actor, f: &mut Vec<Value>, ss: &[S]) -> R<Flow> {
-        for s in ss {
-            match self.stmt(a, f, s)? {
-                Flow::Next => {}
-                other => return Ok(other),
-            }
-        }
-        Ok(Flow::Next)
+    // ---- what compiled code calls ----------------------------------------------------
+
+    /// Runs `body`'s compiled statements in `frame`.
+    pub(super) fn run_body(&mut self, a: Actor, body: &Body, frame: &mut Vec<Value>) -> R<Flow> {
+        let run = body
+            .run
+            .0
+            .as_ref()
+            .expect("bodies are compiled with the code");
+        run(self, a, frame)
     }
 
-    /// Evaluates the keys along `p`: its root (local or var) and the steps from it.
-    fn path(
+    /// `choose(v)`: a number below `v`, or an element of the collection `v`.
+    pub(super) fn choose_from(&mut self, a: Actor, v: Value, sp: Option<TsSpan>) -> R<Value> {
+        let n = match &v {
+            Value::Int(n) => (*n).max(0) as usize,
+            Value::Seq(s) => s.len(),
+            Value::Set(s) => s.len(),
+            Value::Map(m) => m.len(),
+            _ => 0,
+        };
+        if n == 0 {
+            return Err(self.error(a, sp, "choose from nothing (an empty collection or 0)"));
+        }
+        let i = self.choose_below(n);
+        Ok(match v {
+            Value::Int(_) => Value::Int(i as i64),
+            Value::Seq(s) => s[i].clone(),
+            Value::Set(s) => s.iter().nth(i).cloned().unwrap_or(Value::Null),
+            Value::Map(m) => m.keys().nth(i).cloned().unwrap_or(Value::Null),
+            _ => Value::Null,
+        })
+    }
+
+    /// Why `c[k]` has no value.
+    pub(super) fn index_error(
         &mut self,
         a: Actor,
-        f: &mut Vec<Value>,
-        p: &Place,
+        c: &Value,
+        k: &Value,
         sp: Option<TsSpan>,
-        out: &mut Vec<PathStep>,
-    ) -> R<(bool, Ix)> {
-        match p {
-            Place::Local(i) => Ok((true, *i)),
-            Place::Var(i) => Ok((false, *i)),
-            Place::Field(x, i) => {
-                let root = self.path(a, f, x, sp, out)?;
-                out.push(PathStep::Field(*i));
-                Ok(root)
+    ) -> Stop {
+        match (c, k) {
+            (Value::Seq(s), Value::Int(i)) => self.error(
+                a,
+                sp,
+                format!("index {i} is out of range (size {})", s.len()),
+            ),
+            (Value::Map(_), k) => {
+                let mut key = String::new();
+                let names = |id| self.machine_name(id);
+                display(k, &mut key, &names);
+                self.error(a, sp, format!("key {key} is not in the map"))
             }
-            Place::Index(x, k, map) => {
-                let root = self.path(a, f, x, sp, out)?;
-                let k = self.eval(a, f, k, sp)?;
-                out.push(if *map {
-                    PathStep::Map(k)
-                } else {
-                    PathStep::Seq(k)
-                });
-                Ok(root)
-            }
+            _ => self.error(a, sp, "index of a non-collection"),
         }
     }
 
-    /// Applies `op` to the value at place `p`; `insert` lets a last map step add the key.
-    fn update(
+    /// A format string filled with `vs`.
+    pub(super) fn format(&self, pieces: &[Piece], vs: &[Value]) -> Value {
+        let mut out = String::new();
+        let names = |id| self.machine_name(id);
+        for p in pieces {
+            match p {
+                Piece::Text(t) => out.push_str(t),
+                Piece::Arg(i) => {
+                    if let Some(v) = vs.get(*i) {
+                        display(v, &mut out, &names);
+                    }
+                }
+            }
+        }
+        Value::Str(out.into())
+    }
+
+    /// Applies `op` to the value at `steps` from a local (`local`) or var `root`;
+    /// `insert` lets a last map step add the key.
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn update_at(
         &mut self,
         a: Actor,
-        f: &mut Vec<Value>,
-        p: &Place,
+        f: &mut [Value],
+        local: bool,
+        root: Ix,
+        steps: Vec<PathStep>,
         sp: Option<TsSpan>,
         insert: bool,
         op: impl FnOnce(&mut Value) -> Result<(), String>,
     ) -> R<()> {
-        let mut steps = Vec::new();
-        let (local, i) = self.path(a, f, p, sp, &mut steps)?;
         let root = if local {
-            &mut f[i as usize]
+            &mut f[root as usize]
         } else {
-            &mut self.vars(a)[i as usize]
+            &mut self.vars(a)[root as usize]
         };
         let res = (|| {
             let mut cur = root;
@@ -816,209 +620,96 @@ impl<'c> Runtime<'c> {
         res.map_err(|e| self.error(a, sp, e))
     }
 
-    fn stmt(&mut self, a: Actor, f: &mut Vec<Value>, s: &S) -> R<Flow> {
-        let sp = s.span;
-        match &s.kind {
-            K::Assign(Place::Local(i), e) => {
-                let v = self.eval(a, f, e, sp)?;
-                f[*i as usize] = v;
-            }
-            K::Assign(Place::Var(i), e) => {
-                let v = self.eval(a, f, e, sp)?;
-                self.vars(a)[*i as usize] = v;
-            }
-            K::Assign(p, e) => {
-                let v = self.eval(a, f, e, sp)?;
-                self.update(a, f, p, sp, true, |slot| {
-                    *slot = v;
-                    Ok(())
-                })?;
-            }
-            K::Insert(p, i, e) => {
-                let i = self.eval(a, f, i, sp)?;
-                let v = self.eval(a, f, e, sp)?;
-                self.update(a, f, p, sp, false, |slot| match (slot, i) {
-                    (Value::Seq(s), Value::Int(i)) if i >= 0 && i as usize <= s.len() => {
-                        Rc::make_mut(s).insert(i as usize, v);
-                        Ok(())
-                    }
-                    (Value::Seq(s), Value::Int(i)) => {
-                        Err(format!("insert at {i} is out of range (size {})", s.len()))
-                    }
-                    _ => Err("insert into a non-seq".into()),
-                })?;
-            }
-            K::Add(p, e) => {
-                let v = self.eval(a, f, e, sp)?;
-                self.update(a, f, p, sp, false, |slot| match slot {
-                    Value::Set(s) => {
-                        Rc::make_mut(s).insert(v);
-                        Ok(())
-                    }
-                    _ => Err("add to a non-set".into()),
-                })?;
-            }
-            K::Remove(p, e) => {
-                let k = self.eval(a, f, e, sp)?;
-                self.update(a, f, p, sp, false, |slot| match (slot, k) {
-                    (Value::Map(m), k) => {
-                        Rc::make_mut(m).remove(&k);
-                        Ok(())
-                    }
-                    (Value::Set(s), k) => {
-                        Rc::make_mut(s).remove(&k);
-                        Ok(())
-                    }
-                    (Value::Seq(s), Value::Int(i)) if i >= 0 && (i as usize) < s.len() => {
-                        Rc::make_mut(s).remove(i as usize);
-                        Ok(())
-                    }
-                    (Value::Seq(s), Value::Int(i)) => {
-                        Err(format!("remove at {i} is out of range (size {})", s.len()))
-                    }
-                    _ => Err("remove from a non-collection".into()),
-                })?;
-            }
-            K::If(arms, els) => {
-                for (c, b) in arms {
-                    if self.eval(a, f, c, sp)?.as_bool() {
-                        return self.block(a, f, b);
-                    }
-                }
-                return self.block(a, f, els);
-            }
-            K::While(c, b) => {
-                while self.eval(a, f, c, sp)?.as_bool() {
-                    match self.block(a, f, b)? {
-                        Flow::Break => break,
-                        Flow::Next | Flow::Continue => {}
-                        other => return Ok(other),
-                    }
-                }
-            }
-            K::BreakUnless(c) => {
-                if !self.eval(a, f, c, sp)?.as_bool() {
-                    return Ok(Flow::Break);
-                }
-            }
-            K::Foreach(i, c, b) => {
-                let items: Rc<Vec<Value>> = match self.eval(a, f, c, sp)? {
-                    Value::Seq(s) => s,
-                    Value::Set(s) => Rc::new(s.iter().cloned().collect()),
-                    Value::Map(m) => Rc::new(m.keys().cloned().collect()),
-                    _ => Rc::default(),
-                };
-                for x in items.iter() {
-                    f[*i as usize] = x.clone();
-                    match self.block(a, f, b)? {
-                        Flow::Break => break,
-                        Flow::Next | Flow::Continue => {}
-                        other => return Ok(other),
-                    }
-                }
-            }
-            K::Break => return Ok(Flow::Break),
-            K::Continue => return Ok(Flow::Continue),
-            K::Return(e) => {
-                let v = match e {
-                    Some(e) => self.eval(a, f, e, sp)?,
-                    None => Value::Null,
-                };
-                return Ok(Flow::Return(v));
-            }
-            K::Send(t, ev, p) => {
-                let target = self.eval(a, f, t, sp)?;
-                let payload = match p {
-                    Some(p) => self.eval(a, f, p, sp)?,
-                    None => Value::Null,
-                };
-                let Value::Machine(id) = target else {
-                    let name = self.event_name(*ev);
-                    return Err(self.error(a, sp, format!("sends {name} to null")));
-                };
-                let ev = Ev { id: *ev, payload };
-                if let Actor::Machine(m) = a {
-                    let state = self.machines[m].state;
-                    self.machines[m].outbox.push_back(Action::Send {
-                        target: id,
-                        ev,
-                        state,
-                        span: sp,
-                    });
-                }
-            }
-            K::Raise(ev, p) => {
-                let payload = match p {
-                    Some(p) => self.eval(a, f, p, sp)?,
-                    None => Value::Null,
-                };
-                let ev = Ev { id: *ev, payload };
-                self.record(|rt| Step {
-                    kind: "raise",
-                    machine: rt.actor_name(a),
-                    state: rt.state_name(a),
-                    event: Some(rt.event_name(ev.id)),
-                    target: None,
-                    payload: rt.payload_json(&ev),
-                    text: format!(
-                        "{} raised event {}",
-                        rt.actor_name(a).unwrap_or_default(),
-                        rt.event_name(ev.id)
-                    ),
+    /// `send target, ev, payload`: queued in the sender's outbox, seen at its next step.
+    pub(super) fn send(
+        &mut self,
+        a: Actor,
+        target: Value,
+        ev: Ix,
+        payload: Value,
+        sp: Option<TsSpan>,
+    ) -> R<()> {
+        let Value::Machine(id) = target else {
+            let name = self.event_name(ev);
+            return Err(self.error(a, sp, format!("sends {name} to null")));
+        };
+        if let Actor::Machine(m) = a {
+            let state = self.machines[m].state;
+            self.machines[m].outbox.push_back(Action::Send {
+                target: id,
+                ev: Ev { id: ev, payload },
+                state,
+                span: sp,
+            });
+        }
+        Ok(())
+    }
+
+    /// `raise ev, payload`: handled next, in the current state.
+    pub(super) fn raise(&mut self, a: Actor, ev: Ix, payload: Value, sp: Option<TsSpan>) -> Flow {
+        let ev = Ev { id: ev, payload };
+        self.record(|rt| Step {
+            kind: "raise",
+            machine: rt.actor_name(a),
+            state: rt.state_name(a),
+            event: Some(rt.event_name(ev.id)),
+            target: None,
+            payload: rt.payload_json(&ev),
+            text: format!(
+                "{} raised event {}",
+                rt.actor_name(a).unwrap_or_default(),
+                rt.event_name(ev.id)
+            ),
+            span: sp,
+        });
+        Flow::Leave(Trans::Raise(ev))
+    }
+
+    /// `announce ev, payload`: seen by the specs at the machine's next step.
+    pub(super) fn announce(
+        &mut self,
+        a: Actor,
+        ev: Ix,
+        payload: Value,
+        sp: Option<TsSpan>,
+    ) -> R<()> {
+        let ev = Ev { id: ev, payload };
+        match a {
+            Actor::Machine(m) => {
+                let state = self.machines[m].state;
+                self.machines[m].outbox.push_back(Action::Announce {
+                    ev,
+                    state,
                     span: sp,
                 });
-                return Ok(Flow::Leave(Trans::Raise(ev)));
+                Ok(())
             }
-            K::Announce(ev, p) => {
-                let payload = match p {
-                    Some(p) => self.eval(a, f, p, sp)?,
-                    None => Value::Null,
-                };
-                let ev = Ev { id: *ev, payload };
-                match a {
-                    Actor::Machine(m) => {
-                        let state = self.machines[m].state;
-                        self.machines[m].outbox.push_back(Action::Announce {
-                            ev,
-                            state,
-                            span: sp,
-                        });
-                    }
-                    _ => self.notify(&ev)?,
-                }
-            }
-            K::Halt => return Ok(Flow::Leave(Trans::Halt)),
-            K::Goto(st) => return Ok(Flow::Leave(Trans::Goto(*st))),
-            K::Assert(c, m) => {
-                if !self.eval(a, f, c, sp)?.as_bool() {
-                    let msg = match m {
-                        Some(m) => match self.eval(a, f, m, sp)? {
-                            Value::Str(s) => s.to_string(),
-                            _ => String::new(),
-                        },
-                        None => String::new(),
-                    };
-                    let message = if msg.is_empty() {
-                        "Assertion Failed".to_string()
-                    } else {
-                        format!("Assertion Failed: {msg}")
-                    };
-                    return Err(self.fail("assertion", message, a, sp));
-                }
-            }
-            K::Print(e) => {
-                self.eval(a, f, e, sp)?;
-            }
-            K::Eval(e) => {
-                self.eval(a, f, e, sp)?;
-            }
+            _ => self.notify(&ev),
         }
-        Ok(Flow::Next)
+    }
+
+    /// A failed `assert`, with its message.
+    pub(super) fn assert_failed(
+        &mut self,
+        a: Actor,
+        msg: Option<Value>,
+        sp: Option<TsSpan>,
+    ) -> Stop {
+        let msg = match msg {
+            Some(Value::Str(s)) => s.to_string(),
+            _ => String::new(),
+        };
+        let message = if msg.is_empty() {
+            "Assertion Failed".to_string()
+        } else {
+            format!("Assertion Failed: {msg}")
+        };
+        self.fail("assertion", message, a, sp)
     }
 
     // ---- machines --------------------------------------------------------------------
 
-    fn create(&mut self, decl: Ix, payload: Value, creator: Actor) -> Value {
+    pub(super) fn create(&mut self, decl: Ix, payload: Value, creator: Actor) -> Value {
         let code = self.code;
         let m = &code.machines[decl as usize];
         self.machines.push(Mach {
@@ -1121,7 +812,7 @@ impl<'c> Runtime<'c> {
         if body.takes_param {
             frame[0] = payload;
         }
-        let flow = self.block(a, &mut frame, &body.stmts)?;
+        let flow = self.run_body(a, body, &mut frame)?;
         self.release(frame);
         match flow {
             Flow::Leave(t) => Ok(Flow::Leave(t)),

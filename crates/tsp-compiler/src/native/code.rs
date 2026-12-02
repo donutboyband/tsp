@@ -99,6 +99,8 @@ pub struct Body {
     pub span: TsSpan,
     /// The handler takes the event payload (or the `ctx.new` fields) in slot 0.
     pub takes_param: bool,
+    /// `stmts` compiled to closures ([`super::compile`]).
+    pub run: super::compile::Compiled,
 }
 
 #[derive(Debug)]
@@ -564,6 +566,7 @@ impl<'p> Resolver<'p> {
             stmts: self.stmts(&sc, &b.stmts)?,
             span,
             takes_param,
+            run: Default::default(),
         })
     }
 
@@ -681,7 +684,7 @@ pub fn resolve(prog: &ir::Program) -> Result<Code, String> {
             .copied()
             .ok_or_else(|| format!("unknown machine `{n}`"))
     };
-    Ok(Code {
+    let mut code = Code {
         events: prog
             .events
             .iter()
@@ -705,5 +708,7 @@ pub fn resolve(prog: &ir::Program) -> Result<Code, String> {
                 })
             })
             .collect::<R<_>>()?,
-    })
+    };
+    super::compile::compile(&mut code);
+    Ok(code)
 }
