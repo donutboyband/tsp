@@ -73,6 +73,9 @@ struct Mach {
     outbox: VecDeque<Action>,
     /// Its creation was delivered: it may run.
     born: bool,
+    /// Whether its queue holds an event it can take now; `None` once the queue or its
+    /// state changed.
+    ready: std::cell::Cell<Option<bool>>,
     /// Not started yet: the payload of its start state's entry.
     start: Option<Value>,
     halted: bool,
@@ -227,6 +230,13 @@ pub struct Runtime<'c> {
     pub steps: usize,
     enabled: Vec<usize>,
     pct: Option<Pct>,
+    /// Whether each machine can run, kept up to date for the machines in `dirty`.
+    can_run: Vec<bool>,
+    /// Machines whose `can_run` may have changed: the one that ran, an event's target, a
+    /// new or started machine.
+    dirty: Vec<usize>,
+    /// Spare frames, to run handlers and functions without allocating.
+    frames: Vec<Vec<Value>>,
     /// Skews every random choice toward its low (`false`) or high (`true`) values.
     skew: Option<bool>,
 }
@@ -243,6 +253,9 @@ impl<'c> Runtime<'c> {
             steps: 0,
             enabled: Vec::new(),
             pct: None,
+            frames: Vec::new(),
+            can_run: Vec::new(),
+            dirty: Vec::new(),
             skew: None,
         }
     }
@@ -421,7 +434,41 @@ impl<'c> Runtime<'c> {
         }
     }
 
+    fn vars_ref(&self, a: Actor) -> Option<&Vec<Value>> {
+        match a {
+            Actor::Machine(m) => Some(&self.machines[m].vars),
+            Actor::Monitor(i) => Some(&self.monitors[i].vars),
+            Actor::Pure => None,
+        }
+    }
+
+    /// The value of `e` without copying, when it names one already stored: a local, a
+    /// var, or a field or element of one (with a key that is itself such a value).
+    /// `None` when it isn't, or on any error, which `eval` then reports.
+    fn peek<'v>(&'v self, a: Actor, f: &'v [Value], e: &'v E) -> Option<&'v Value> {
+        match e {
+            E::Const(v) => Some(v),
+            E::Local(i) => f.get(*i as usize),
+            E::Var(i) => self.vars_ref(a)?.get(*i as usize),
+            E::Field(x, i) => match self.peek(a, f, x)? {
+                Value::Tuple(t) => t.get(*i as usize),
+                _ => None,
+            },
+            E::Index(x, k, _) => match (self.peek(a, f, x)?, self.peek(a, f, k)?) {
+                (Value::Seq(s), Value::Int(i)) => s.get(usize::try_from(*i).ok()?),
+                (Value::Map(m), k) => m.get(k),
+                _ => None,
+            },
+            _ => None,
+        }
+    }
+
     fn eval(&mut self, a: Actor, f: &mut Vec<Value>, e: &E, sp: Option<TsSpan>) -> R<Value> {
+        if let E::Field(..) | E::Index(..) = e {
+            if let Some(v) = self.peek(a, f, e) {
+                return Ok(v.clone());
+            }
+        }
         Ok(match e {
             E::Const(v) => v.clone(),
             E::Local(i) => f[*i as usize].clone(),
@@ -501,6 +548,21 @@ impl<'c> Runtime<'c> {
                 Value::Float(v) => Value::Float(-v),
                 _ => return Err(self.error(a, sp, "negating a non-number")),
             },
+            E::Bin(
+                op @ (BinOp::Eq | BinOp::Ne | BinOp::Lt | BinOp::Le | BinOp::Gt | BinOp::Ge),
+                l,
+                r,
+            ) if self.peek(a, f, l).is_some() && self.peek(a, f, r).is_some() => {
+                let (l, r) = (self.peek(a, f, l).unwrap(), self.peek(a, f, r).unwrap());
+                Value::Bool(match op {
+                    BinOp::Eq => l == r,
+                    BinOp::Ne => l != r,
+                    BinOp::Lt => l < r,
+                    BinOp::Le => l <= r,
+                    BinOp::Gt => l > r,
+                    _ => l >= r,
+                })
+            }
             E::Bin(op, l, r) => {
                 let l = self.eval(a, f, l, sp)?;
                 match op {
@@ -513,21 +575,35 @@ impl<'c> Runtime<'c> {
                 self.binary(*op, l, r, a, sp)?
             }
             E::In(x, c) => {
-                let x = self.eval(a, f, x, sp)?;
-                Value::Bool(match self.eval(a, f, c, sp)? {
-                    Value::Seq(s) => s.contains(&x),
-                    Value::Set(s) => s.contains(&x),
-                    Value::Map(m) => m.contains_key(&x),
+                let has = |x: &Value, c: &Value| match c {
+                    Value::Seq(s) => s.contains(x),
+                    Value::Set(s) => s.contains(x),
+                    Value::Map(m) => m.contains_key(x),
                     _ => false,
-                })
+                };
+                if let (Some(x), Some(c)) = (self.peek(a, f, x), self.peek(a, f, c)) {
+                    return Ok(Value::Bool(has(x, c)));
+                }
+                let x = self.eval(a, f, x, sp)?;
+                if let Some(c) = self.peek(a, f, c) {
+                    return Ok(Value::Bool(has(&x, c)));
+                }
+                let c = self.eval(a, f, c, sp)?;
+                Value::Bool(has(&x, &c))
             }
-            E::Size(x) => Value::Int(match self.eval(a, f, x, sp)? {
-                Value::Seq(s) => s.len(),
-                Value::Set(s) => s.len(),
-                Value::Map(m) => m.len(),
-                Value::Str(s) => s.chars().count(),
-                _ => 0,
-            } as i64),
+            E::Size(x) => {
+                let size = |v: &Value| match v {
+                    Value::Seq(s) => s.len(),
+                    Value::Set(s) => s.len(),
+                    Value::Map(m) => m.len(),
+                    Value::Str(s) => s.chars().count(),
+                    _ => 0,
+                } as i64;
+                match self.peek(a, f, x) {
+                    Some(v) => Value::Int(size(v)),
+                    None => Value::Int(size(&self.eval(a, f, x, sp)?)),
+                }
+            }
             E::Keys(x) => match self.eval(a, f, x, sp)? {
                 Value::Map(m) => Value::Seq(Rc::new(m.keys().cloned().collect())),
                 _ => Value::Seq(Rc::default()),
@@ -572,13 +648,11 @@ impl<'c> Runtime<'c> {
                 };
                 let code = self.code;
                 let body = &code.machines[decl as usize].helpers[*i as usize].body;
-                let args = self.args(a, f, args, sp)?;
-                self.call(a, body, args)?
+                self.call(a, f, body, args, a, sp)?
             }
             E::CallFun(i, args) => {
                 let code = self.code;
-                let args = self.args(a, f, args, sp)?;
-                self.call(Actor::Pure, &code.funs[*i as usize].body, args)?
+                self.call(a, f, &code.funs[*i as usize].body, args, Actor::Pure, sp)?
             }
             E::New(decl, init) => {
                 let payload = match init {
@@ -588,20 +662,6 @@ impl<'c> Runtime<'c> {
                 self.create(*decl, payload, a)
             }
         })
-    }
-
-    fn args(
-        &mut self,
-        a: Actor,
-        f: &mut Vec<Value>,
-        args: &[E],
-        sp: Option<TsSpan>,
-    ) -> R<Vec<Value>> {
-        let mut vs = Vec::with_capacity(args.len());
-        for x in args {
-            vs.push(self.eval(a, f, x, sp)?);
-        }
-        Ok(vs)
     }
 
     fn binary(&mut self, op: BinOp, l: Value, r: Value, a: Actor, sp: Option<TsSpan>) -> R<Value> {
@@ -630,13 +690,36 @@ impl<'c> Runtime<'c> {
         })
     }
 
-    /// Runs `body` with `args` in its first slots; its result, or null.
-    fn call(&mut self, a: Actor, body: &Body, args: Vec<Value>) -> R<Value> {
-        let mut frame = body.init.clone();
-        for (i, v) in args.into_iter().enumerate() {
-            frame[i] = v;
+    /// A frame for `body`, its slots at their initial values.
+    fn frame(&mut self, body: &Body) -> Vec<Value> {
+        let mut f = self.frames.pop().unwrap_or_default();
+        f.extend_from_slice(&body.init);
+        f
+    }
+
+    fn release(&mut self, mut f: Vec<Value>) {
+        f.clear();
+        self.frames.push(f);
+    }
+
+    /// Runs `body` with `args` (evaluated in the caller's frame `f`) in its first slots;
+    /// its result, or null.
+    fn call(
+        &mut self,
+        a: Actor,
+        f: &mut Vec<Value>,
+        body: &Body,
+        args: &[E],
+        callee: Actor,
+        sp: Option<TsSpan>,
+    ) -> R<Value> {
+        let mut frame = self.frame(body);
+        for (i, x) in args.iter().enumerate() {
+            frame[i] = self.eval(a, f, x, sp)?;
         }
-        match self.block(a, &mut frame, &body.stmts)? {
+        let flow = self.block(callee, &mut frame, &body.stmts)?;
+        self.release(frame);
+        match flow {
             Flow::Return(v) => Ok(v),
             _ => Ok(Value::Null),
         }
@@ -736,6 +819,14 @@ impl<'c> Runtime<'c> {
     fn stmt(&mut self, a: Actor, f: &mut Vec<Value>, s: &S) -> R<Flow> {
         let sp = s.span;
         match &s.kind {
+            K::Assign(Place::Local(i), e) => {
+                let v = self.eval(a, f, e, sp)?;
+                f[*i as usize] = v;
+            }
+            K::Assign(Place::Var(i), e) => {
+                let v = self.eval(a, f, e, sp)?;
+                self.vars(a)[*i as usize] = v;
+            }
             K::Assign(p, e) => {
                 let v = self.eval(a, f, e, sp)?;
                 self.update(a, f, p, sp, true, |slot| {
@@ -937,10 +1028,13 @@ impl<'c> Runtime<'c> {
             queue: VecDeque::new(),
             outbox: VecDeque::new(),
             born: false,
+            ready: Default::default(),
             start: Some(payload),
             halted: false,
         });
         let id = self.machines.len() as u32;
+        self.can_run.push(false);
+        self.dirty.push(id as usize - 1);
         match creator {
             Actor::Machine(c) => self.machines[c].outbox.push_back(Action::Create(id)),
             _ => self.born(id, creator),
@@ -953,6 +1047,7 @@ impl<'c> Runtime<'c> {
         let code = self.code;
         let x = &mut self.machines[id as usize - 1];
         x.born = true;
+        self.dirty.push(id as usize - 1);
         let m = &code.machines[x.decl as usize];
         self.record(|rt| {
             let name = rt.machine_name(id);
@@ -989,12 +1084,24 @@ impl<'c> Runtime<'c> {
         let x = &self.machines[m];
         !x.outbox.is_empty()
             || (x.born && x.start.is_some())
-            || (x.born && !x.halted && x.queue.iter().any(|e| self.can_take(m, e.id)))
+            || (x.born && !x.halted && self.ready(m))
+    }
+
+    /// Whether `m`'s queue holds an event it can take in its state (cached).
+    fn ready(&self, m: usize) -> bool {
+        let x = &self.machines[m];
+        if let Some(r) = x.ready.get() {
+            return r;
+        }
+        let r = x.queue.iter().any(|e| self.can_take(m, e.id));
+        x.ready.set(Some(r));
+        r
     }
 
     /// The next event `m` can handle: ignored events before it are dropped, deferred ones
     /// stay.
     fn dequeue(&mut self, m: usize) -> Option<Ev> {
+        self.machines[m].ready.set(None);
         let mut i = 0;
         while i < self.machines[m].queue.len() {
             let id = self.machines[m].queue[i].id;
@@ -1010,11 +1117,13 @@ impl<'c> Runtime<'c> {
     }
 
     fn run_handler(&mut self, a: Actor, body: &Body, payload: Value) -> R<Flow> {
-        let mut frame = body.init.clone();
+        let mut frame = self.frame(body);
         if body.takes_param {
             frame[0] = payload;
         }
-        match self.block(a, &mut frame, &body.stmts)? {
+        let flow = self.block(a, &mut frame, &body.stmts)?;
+        self.release(frame);
+        match flow {
             Flow::Leave(t) => Ok(Flow::Leave(t)),
             _ => Ok(Flow::Next),
         }
@@ -1043,7 +1152,10 @@ impl<'c> Runtime<'c> {
     fn set_state(&mut self, a: Actor, s: Ix) {
         let code = self.code;
         match a {
-            Actor::Machine(m) => self.machines[m].state = s,
+            Actor::Machine(m) => {
+                self.machines[m].state = s;
+                self.machines[m].ready.set(None);
+            }
             Actor::Monitor(i) => {
                 self.monitors[i].state = s;
                 if code.machines[self.monitors[i].decl as usize].states[s as usize].cold {
@@ -1176,6 +1288,8 @@ impl<'c> Runtime<'c> {
                 let t = target as usize - 1;
                 if !self.machines[t].halted {
                     self.machines[t].queue.push_back(ev);
+                    self.machines[t].ready.set(None);
+                    self.dirty.push(t);
                 }
             }
             Action::Announce { ev, state, span } => {
@@ -1273,7 +1387,10 @@ impl<'c> Runtime<'c> {
         loop {
             let mut enabled = std::mem::take(&mut self.enabled);
             enabled.clear();
-            enabled.extend((0..self.machines.len()).filter(|&m| self.is_enabled(m)));
+            while let Some(m) = self.dirty.pop() {
+                self.can_run[m] = self.is_enabled(m);
+            }
+            enabled.extend((0..self.machines.len()).filter(|&m| self.can_run[m]));
             if enabled.is_empty() {
                 self.enabled = enabled;
                 if let Some(i) = (0..self.monitors.len()).find(|&i| self.hot(i)) {
@@ -1290,6 +1407,7 @@ impl<'c> Runtime<'c> {
                 None => enabled[self.rng.below(enabled.len())],
             };
             self.enabled = enabled;
+            self.dirty.push(m);
             self.step(m)?;
             self.steps += 1;
             for i in 0..self.monitors.len() {

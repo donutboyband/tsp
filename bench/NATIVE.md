@@ -1,12 +1,12 @@
 # Native engine against Snap Pea
 
 **Result:** with random schedules, the native engine (`tsp check --engine native`) costs
-**0.98× Snap Pea per schedule** (median over 8 tests; range 0.54–1.27×). It is faster on
-the small tutorials and up to 1.27× slower on the larger Raft clusters. It finds the same
+**0.76× Snap Pea per schedule** (median over 8 tests; range 0.47–0.94×), after the
+optimizations below. It is faster on every test, by the most on the small tutorials. It finds the same
 bugs in about the same number of schedules. Neither engine finds the unreliable-Raft bug
 with random schedules in 20 × 20,000 tries; Snap Pea's default `auto` strategy does.
 
-So a native interpreter is not, by itself, a speedup. What the engine buys is control over
+So a native interpreter is a modest speedup, not a large one. What the engine buys is control over
 search. **With PCT added, it finds the Raft bug on every seed**, in about the time Snap
 Pea's portfolio takes (see [Search strategies](#search-strategies)).
 
@@ -33,24 +33,41 @@ Random strategy, one worker, seeds 1–5, 2000 schedules per seed; medians over 
 
 | Test | Engine | ms | µs / schedule | steps / schedule | ns / step |
 |---|---|---|---|---|---|
-| tcSingleClientNoFailure | Snap Pea | 78 | 38.8 | 153 | 254 |
-|  | native | 50 | 25.0 | 132 | 190 |
-| tcMultipleClients | Snap Pea | 98 | 48.8 | 131 | 367 |
-|  | native | 72 | 35.8 | 116 | 309 |
-| tcCrazyUserUsingCoffeeMachine | Snap Pea | 17 | 8.3 | 35 | 238 |
-|  | native | 9 | 4.5 | 30 | 151 |
-| oneClientOneServerReliable | Snap Pea | 121 | 60.5 | 140 | 432 |
-|  | native | 110 | 54.9 | 151 | 364 |
-| threeClientsOneServerReliable | Snap Pea | 339 | 169.7 | 410 | 414 |
-|  | native | 355 | 177.7 | 473 | 376 |
-| oneClientThreeServersReliable | Snap Pea | 656 | 327.8 | 630 | 520 |
-|  | native | 747 | 373.4 | 613 | 609 |
-| twoClientsThreeServersReliable | Snap Pea | 1469 | 734.6 | 1454 | 504 |
-|  | native | 1666 | 833.0 | 1375 | 606 |
-| oneClientFiveServersReliable | Snap Pea | 2171 | 1085.6 | 1679 | 650 |
-|  | native | 2762 | 1381.1 | 1553 | 883 |
+| tcSingleClientNoFailure | Snap Pea | 76 | 38.2 | 153 | 250 |
+|  | native | 39 | 19.4 | 132 | 147 |
+| tcMultipleClients | Snap Pea | 92 | 46.0 | 131 | 353 |
+|  | native | 57 | 28.6 | 116 | 247 |
+| tcCrazyUserUsingCoffeeMachine | Snap Pea | 16 | 8.1 | 35 | 233 |
+|  | native | 8 | 3.8 | 30 | 129 |
+| oneClientOneServerReliable | Snap Pea | 118 | 59.2 | 140 | 424 |
+|  | native | 86 | 43.2 | 151 | 286 |
+| threeClientsOneServerReliable | Snap Pea | 331 | 165.5 | 410 | 403 |
+|  | native | 260 | 130.0 | 473 | 274 |
+| oneClientThreeServersReliable | Snap Pea | 650 | 325.0 | 630 | 516 |
+|  | native | 553 | 276.7 | 613 | 450 |
+| twoClientsThreeServersReliable | Snap Pea | 1434 | 716.9 | 1454 | 493 |
+|  | native | 1213 | 606.6 | 1375 | 439 |
+| oneClientFiveServersReliable | Snap Pea | 2175 | 1087.5 | 1679 | 644 |
+|  | native | 2041 | 1020.7 | 1553 | 651 |
 
-native / Snap Pea per schedule: median 0.98× (range 0.54–1.27×)
+native / Snap Pea per schedule: median 0.76× (range 0.47–0.94×)
+
+Before the optimizations below, the same run gave 0.98× (range 0.54–1.27×), with
+`oneClientFiveServersReliable` at 1,381 µs per schedule.
+
+### Optimizations
+
+Measured on `oneClientFiveServersReliable` (µs per schedule, 3 seeds × 1,000):
+
+| Change | µs / schedule |
+|---|---|
+| Baseline | 1,373 |
+| Read places (`v.log[i]`, `m.get(k)`, sizes, `in`, comparisons) by reference instead of cloning each container on the way; reuse frames; cache whether a machine's queue has an event it can take | 1,109 |
+| Assign to a plain local or var without building a path | 1,063 |
+| Recompute only the machines a step can affect (the one that ran, an event's target, a new machine) instead of every machine | 1,026 |
+
+What's left is mostly the tree-walking interpreter itself (`eval`, `stmt`, `peek`: about
+60% of samples). Going further means compiling the IR to closures or bytecode.
 
 ## Bug finding
 
@@ -139,9 +156,12 @@ One worker, seeds 1–5, at most 20000 schedules per seed. Medians over the seed
 
 | Test | Snap Pea auto: schedules, ms | native auto: schedules, ms |
 |---|---|---|
-| oneClientThreeServersUnreliable | 207, 289 | 1,775, 759 |
-| oneClientFiveServersUnreliable | 262, 661 | 512, 696 |
-| twoClientsThreeServersUnreliable | 564, 1,132 | 726, 664 |
+| oneClientThreeServersUnreliable | 207, 289 | 710, 337 |
+| oneClientFiveServersUnreliable | 262, 661 | 561, 641 |
+| twoClientsThreeServersUnreliable | 564, 1,132 | 686, 620 |
+
+(Native: with skewed choices and after the optimizations; the skew changed which
+schedules run, so these differ from the PCT-only rows above.)
 
 - In 2PC with failures, both engines' PCT find the read/write assertion; Snap Pea's
   portfolio finds it in 5 schedules.
