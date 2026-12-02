@@ -145,5 +145,26 @@ One worker, seeds 1–5, at most 20000 schedules per seed. Medians over the seed
 
 - In 2PC with failures, both engines' PCT find the read/write assertion; Snap Pea's
   portfolio finds it in 5 schedules.
-- Snap Pea's portfolio also detects liveness bugs as repeating cycles (state hashing).
-  The native engine can't yet, so the failure detector's liveness bug is still Snap Pea's.
+
+## Skewed choices, and why not cycle detection
+
+Snap Pea's `auto` finds the failure detector's liveness bug without a cycle. A timer that
+fires on `choose(10) === 0` goes about 16,000 rounds without firing until the spec has been
+hot past the temperature bound. That happens because its portfolio skews each schedule's
+random choices toward low or high values. Under a high skew, `choose(10)` almost never
+returns 0. The native `auto` now does the same: each schedule leans low or high, in turn.
+With it, the native engine reproduces every tutorial result: the failure detector's
+liveness bug, 2PC-with-failure's liveness bug in `Progress`, and client/server's liveness
+bug. `TSP_TEST_ENGINE=native cargo test --test tutorials` passes in 2.3 s, against 6.4 s
+on Snap Pea.
+
+Cycle detection (hash the whole state after each step; a fair return to an earlier state
+with a spec hot throughout is a liveness bug) was built and dropped:
+
+- It found nothing here. The failure detector's loop is not fair: its timer never takes
+  the firing value, and Snap Pea's own cycle check rejects such loops too. The retry
+  model's endless loop never repeats a state, because a drop counter keeps growing.
+- Hashing the state every step made Raft checking about 5× slower (5.9 s against 1.2 s for
+  1,000 schedules).
+
+It would pay off with exhaustive search, where Snap Pea uses it, not with sampling.

@@ -40,7 +40,8 @@ pub struct Plan {
 }
 
 /// PCT depths: priority change points per schedule. `auto` cycles through them with
-/// random schedules in between.
+/// random schedules in between, and skews every schedule's random choices (low for one
+/// round of the cycle, high for the next).
 pub const PCT_DEPTHS: [usize; 2] = [10, 20];
 
 impl Plan {
@@ -108,7 +109,12 @@ impl Plan {
         depth: Option<usize>,
         trace: bool,
     ) -> run::Runtime<'c> {
-        let rt = run::Runtime::new(code, schedule_seed(seed, i), trace);
+        let mut rt = run::Runtime::new(code, schedule_seed(seed, i), trace);
+        if self.strategy == Strategy::Auto {
+            // Half the schedules lean low, half high, alternating with the depth cycle.
+            let high = (i / (PCT_DEPTHS.len() + 1)) % 2 == 1;
+            rt = rt.with_skew(high);
+        }
         let (mut rt, lim) = match depth {
             Some(d) => (rt.with_pct(d, self.length), self.unfair),
             None => (rt, self.fair),

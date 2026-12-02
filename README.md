@@ -48,11 +48,11 @@ cargo build --release
   schedule), which reaches deep orderings such as the Raft bug.
 - `--engine native` (experimental) checks with tsp's own engine instead of Snap Pea: it
   runs the IR directly, with the same specs, liveness rules and trace format. Its
-  strategies are `random`, `pct` and `auto` (a random schedule, then PCT at depths 10
-  and 20, in turn). It matches Snap Pea's random and PCT results on the semantics
-  models and tutorials (`tests/native.rs`) and finds the Raft bug with PCT. It has no
-  cycle detection, so liveness bugs that only show as a repeating cycle (the failure
-  detector's) are Snap Pea's. Snap Pea stays the default and the reference.
+  strategies are `random`, `pct` and `auto`. `auto` takes turns between a random schedule
+  and PCT at depths 10 and 20, and skews each schedule's `$` and `choose` toward low or
+  high values, as Snap Pea's portfolio does. It reproduces every tutorial result
+  (`TSP_TEST_ENGINE=native cargo test --test tutorials`), Raft's bug included. Snap Pea
+  stays the default and the reference.
 - Human output shows the first 40 and last 60 steps of a long trace (a liveness bug can run
   to the step bound); `--json` always has the full trace.
 

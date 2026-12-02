@@ -227,6 +227,8 @@ pub struct Runtime<'c> {
     pub steps: usize,
     enabled: Vec<usize>,
     pct: Option<Pct>,
+    /// Skews every random choice toward its low (`false`) or high (`true`) values.
+    skew: Option<bool>,
 }
 
 impl<'c> Runtime<'c> {
@@ -241,11 +243,46 @@ impl<'c> Runtime<'c> {
             steps: 0,
             enabled: Vec::new(),
             pct: None,
+            skew: None,
         }
     }
 
     /// Schedules with PCT instead of uniformly at random: `depth` priority change points
     /// among the first `length` steps.
+    /// Skews this schedule's random choices, as Snap Pea's portfolio does: toward the low
+    /// values of every `choose(n)` and `true` for `$`, or the reverse. Every value stays
+    /// possible, but a schedule can be full of injected faults or free of them, and a
+    /// timer can go a long time without firing.
+    pub fn with_skew(mut self, high: bool) -> Self {
+        self.skew = Some(high);
+        self
+    }
+
+    /// A random bool, skewed 7:1 if the schedule is.
+    fn choose_bool(&mut self) -> bool {
+        match self.skew {
+            None => self.rng.below(2) == 1,
+            Some(false) => self.rng.below(8) != 0,
+            Some(true) => self.rng.below(8) == 0,
+        }
+    }
+
+    /// A random number below `n`, skewed (to the fourth power: half of the draws land in
+    /// the lowest or highest 6%) if the schedule is.
+    fn choose_below(&mut self, n: usize) -> usize {
+        let even = self.rng.below(n);
+        let Some(high) = self.skew.filter(|_| n >= 2) else {
+            return even;
+        };
+        let u = (even as f64 + 0.5) / n as f64;
+        let v = if high {
+            1.0 - (1.0 - u).powi(4)
+        } else {
+            u.powi(4)
+        };
+        ((v * n as f64) as usize).min(n - 1)
+    }
+
     pub fn with_pct(mut self, depth: usize, length: usize) -> Self {
         self.pct = Some(Pct::new(&mut self.rng, depth, length));
         self
@@ -393,7 +430,7 @@ impl<'c> Runtime<'c> {
                 Actor::Machine(m) => Value::Machine(m as u32 + 1),
                 _ => Value::Null,
             },
-            E::Nondet => Value::Bool(self.rng.below(2) == 1),
+            E::Nondet => Value::Bool(self.choose_bool()),
             E::Choose(x) => {
                 let v = self.eval(a, f, x, sp)?;
                 let n = match &v {
@@ -410,7 +447,7 @@ impl<'c> Runtime<'c> {
                         "choose from nothing (an empty collection or 0)",
                     ));
                 }
-                let i = self.rng.below(n);
+                let i = self.choose_below(n);
                 match v {
                     Value::Int(_) => Value::Int(i as i64),
                     Value::Seq(s) => s[i].clone(),

@@ -1,10 +1,9 @@
 //! The native engine (`--engine native`) against Snap Pea, both with random schedules: the
 //! same models pass, and the same injected faults fail the same way.
 //!
-//! `TSP_TEST_ENGINE=native cargo test --test check` also runs the end-to-end check tests
-//! on the native engine. Random schedules miss the deep Raft bug; the native engine's PCT
-//! finds it. Liveness bugs that need cycle detection (the failure detector's) stay Snap
-//! Pea's.
+//! `TSP_TEST_ENGINE=native cargo test --test check --test tutorials` also runs the
+//! end-to-end and tutorial tests on the native engine, which reproduces every tutorial
+//! result with its `auto` strategy (PCT and skewed choices).
 
 use tsp_compiler::check::{check, CheckOptions, CheckReport, Engine, Status, Strategy};
 use tsp_compiler::lower::lower;
