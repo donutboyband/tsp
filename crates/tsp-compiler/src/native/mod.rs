@@ -29,7 +29,9 @@ fn schedule_seed(seed: u32, i: usize) -> u64 {
 }
 
 /// How each schedule of a check is run. Everything here follows from the options, the
-/// seed and the model, so a schedule replays from its index alone.
+/// seed and the model, so a schedule replays from its index alone. It is plain data, so a
+/// check builds it once and shares it with every worker and the replay.
+#[derive(Debug, Clone, Copy)]
 pub struct Plan {
     strategy: Strategy,
     /// Random schedules: fair, with the liveness temperature check.
@@ -185,10 +187,16 @@ pub fn check(lowered: &Lowered, opts: &CheckOptions) -> CheckReport {
         return error(opts.test.clone(), "tsp/test", msg, start);
     };
     let test_name = names[ti].to_string();
-    // Code holds `Rc` values, so each worker resolves its own copy.
-    if let Err(e) = code::resolve(&lowered.program) {
-        return error(Some(test_name), "tsp/native", e, start);
-    }
+    // Code holds `Rc` values, so it can't cross threads: this copy builds the plan and
+    // replays the bug, and each worker resolves its own.
+    let code = match code::resolve(&lowered.program) {
+        Ok(c) => c,
+        Err(e) => return error(Some(test_name), "tsp/native", e, start),
+    };
+    let test = &code.tests[ti];
+    // Built once and shared: for PCT it runs the estimate schedules.
+    let plan = Plan::new(&code, test, opts);
+    let plan = &plan;
     let total = opts.schedules.max(1);
     let next = AtomicUsize::new(0);
     // The lowest schedule index that found a bug, so the result doesn't depend on threads.
@@ -199,7 +207,6 @@ pub fn check(lowered: &Lowered, opts: &CheckOptions) -> CheckReport {
             s.spawn(|| {
                 let code = code::resolve(&lowered.program).expect("resolved once already");
                 let test = &code.tests[ti];
-                let plan = Plan::new(&code, test, opts);
                 loop {
                     let i = next.fetch_add(1, Ordering::Relaxed);
                     if i >= total || i >= first_bug.load(Ordering::Relaxed) {
@@ -224,9 +231,7 @@ pub fn check(lowered: &Lowered, opts: &CheckOptions) -> CheckReport {
         };
     }
     // Replay the buggy schedule, recording its steps.
-    let code = code::resolve(&lowered.program).expect("resolved once already");
-    let test = &code.tests[ti];
-    let mut rt = Plan::new(&code, test, opts).run(&code, test, opts.seed, found, true);
+    let mut rt = plan.run(&code, test, opts.seed, found, true);
     let bug = rt
         .bug
         .take()

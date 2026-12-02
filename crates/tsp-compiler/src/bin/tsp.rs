@@ -5,6 +5,8 @@
 //!                       [--json] [--emit-p <dir>]
 //!   tsp lower <file.ts> [-o out.p]
 //!   tsp list-tests <file.ts> [--json]
+//!
+//! `--workers` defaults to 1 for Snap Pea and to every core for `--engine native`.
 
 #[global_allocator]
 static ALLOCATOR: mimalloc::MiMalloc = mimalloc::MiMalloc;
@@ -21,6 +23,9 @@ const USAGE: &str = "usage:
             [--strategy auto|random|pct] [--engine snappea|native] [--json] [--emit-p <dir>]
   tsp lower <file.ts> [-o out.p]
   tsp list-tests <file.ts> [--json]
+
+--workers N runs N checker threads; 0 means every core. The default is 1 for Snap Pea and
+every core for --engine native (whose results don't depend on the worker count).
 
 exit codes: 0 pass, 1 bug found, 2 model or compile error, 3 internal error";
 
@@ -52,6 +57,7 @@ fn parse() -> Result<Args, String> {
             .parse()
             .map_err(|_| format!("{flag} needs a number"))
     };
+    let mut workers = None;
     while let Some(arg) = it.next() {
         match arg.as_str() {
             "--json" => a.json = true,
@@ -59,7 +65,7 @@ fn parse() -> Result<Args, String> {
             "--schedules" => a.opts.schedules = num(it.next(), "--schedules")?,
             "--max-steps" => a.opts.max_steps = Some(num(it.next(), "--max-steps")?),
             "--seed" => a.opts.seed = num(it.next(), "--seed")? as u32,
-            "--workers" => a.opts.workers = num(it.next(), "--workers")?,
+            "--workers" => workers = Some(num(it.next(), "--workers")?),
             "--strategy" => {
                 a.opts.strategy = it
                     .next()
@@ -83,6 +89,13 @@ fn parse() -> Result<Args, String> {
     if a.file.is_empty() {
         return Err(USAGE.into());
     }
+    // The native engine defaults to every core: its result doesn't depend on the worker
+    // count. Snap Pea keeps one worker unless asked.
+    a.opts.workers = match workers {
+        Some(n) => n,
+        None if a.opts.engine == check::Engine::Native => 0,
+        None => a.opts.workers,
+    };
     if a.opts.workers == 0 {
         a.opts.workers = std::thread::available_parallelism()
             .map(|n| n.get())

@@ -11,3 +11,9 @@ rust-version = "1.87"
 # builds. Workspace crates stay at opt-level 0 for fast rebuilds.
 [profile.dev.package."*"]
 opt-level = 3
+
+# About 4% faster checking for slower release builds. Panics still unwind: the CLI catches
+# them to exit with code 3 (internal error), and `examples/corpus.rs` records them.
+[profile.release]
+lto = "fat"
+codegen-units = 1

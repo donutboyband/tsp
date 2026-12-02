@@ -40,7 +40,9 @@ cargo build --release
   schedules, durationMs, bug?: { kind, message, machine, state, location, trace }, diagnostics }`.
 - Exit codes: 0 pass, 1 bug found, 2 model or compile error, 3 internal error. With several
   tests, the worst result wins.
-- `--workers 0` uses every core.
+- `--workers N` runs N checker threads; `--workers 0` uses every core. Snap Pea defaults to
+  one worker; `--engine native` defaults to every core, since its result (bug, schedule
+  index and trace) is the same with any number of workers.
 - `--strategy auto` (the default) uses Snap Pea's portfolio, as `snappea check` does: an
   exhaustive search where one can finish, then guided sampling. `--strategy random` samples
   independent random schedules. Random sampling misses some tutorial bugs that auto finds.
