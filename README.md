@@ -29,6 +29,7 @@ scripts/setup.sh                 # checks Rust ≥ 1.87, builds the CLI, install
 | [docs/CLI.md](docs/CLI.md) | Every command and flag, output formats, the JSON schema, exit codes. |
 | [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) | How lowering and the engine work, module by module. |
 | [AGENTS.md](AGENTS.md) | Orientation for contributors and coding agents: rules, layout, tests, common tasks. |
+| [skills/tsp](skills/tsp/SKILL.md) | A skill for coding agents that write, port or check models: the loop, the API, the subset, porting from P. Install it with `ln -s "$PWD/skills/tsp" ~/.claude/skills/tsp` (or into a project's `.claude/skills/`). |
 | [bench/PCHECK.md](bench/PCHECK.md) | TSP against P's own checker: cost per schedule and time to the first bug. |
 | [bench/NATIVE.md](bench/NATIVE.md) | Engine measurements and the design decisions behind them. |
 

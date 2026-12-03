@@ -66,6 +66,7 @@ compiler and checker are pure Rust.
 | `packages/tsp/src/index.ts` | The authoring API (`events`, `machine`, `spec`, `test`, `ctx`, collection helpers). Types only matter; the functions are stubs. |
 | `examples/` | `payments/payments.ts` (retries and idempotency), `kyc/kyc.ts` (an identity check with a flaky vendor) and `tutorials/` (ports of five P tutorials, MIT). |
 | `bench/` | `PCHECK.md` (against P's own checker), `NATIVE.md` (engine design notes and measurements) and `search-corpus.json` (read by `search_bench`). |
+| `skills/tsp/` | A skill for agents that *use* TSP (write, port, check models). Keep it in step with `docs/MODELING.md` and `docs/CLI.md` when the API or CLI changes. |
 | `docs/` | [CLI.md](docs/CLI.md), [MODELING.md](docs/MODELING.md), [ARCHITECTURE.md](docs/ARCHITECTURE.md). |
 
 ## Tests
