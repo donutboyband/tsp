@@ -7,12 +7,13 @@ bugs in about the same number of schedules. Neither engine finds the unreliable-
 with random schedules in 20 × 20,000 tries; Snap Pea's default `auto` strategy does.
 
 So a native interpreter is a modest speedup, not a large one. What the engine buys is control over
-search, and there it is not yet ahead: **native `auto` needs 1.7–3.5× as many schedules
-as Snap Pea's portfolio on the three hard Raft bugs, and takes 1.2–2.7× less time**,
-thanks to the cheaper schedules (see [Search strategies](#search-strategies)). Earlier
-versions of this file claimed fewer schedules; those numbers came from two engine bugs,
-since fixed: announces were delayed to a later step, which let POS reach orderings P
-doesn't allow, and schedule seeds overlapped.
+search: **native `auto` needs 0.85–1.3× as many schedules as Snap Pea's portfolio on the
+three hard Raft bugs, and takes 3.7–4.6× less time** (see
+[Search strategies](#search-strategies)). Earlier versions of this file claimed fewer
+schedules than Snap Pea; those numbers came from two engine bugs, since fixed: announces
+were delayed to a later step, which let POS reach orderings P doesn't allow, and schedule
+seeds overlapped. Once fixed, POS found none of the Raft bugs, so `auto` replaced it with
+more PCT (see [Retuning `auto`](#retuning-auto-without-pos)).
 
 ## Setup
 
@@ -167,56 +168,79 @@ action is on the same queue (sends to the same target, or the target's own recei
 new priorities; the rest keep theirs. Like PCT it can starve a machine, so it uses the
 unfair step bound. `--strategy pos` runs it on either engine (Snap Pea has its own POS).
 
-`auto` takes turns between a random schedule, PCT at 10, PCT at 20 and POS, and skews
+`auto` takes turns between a random schedule and PCT at depths 10, 20, 30 and 10, and skews
 each schedule's random choices low for one round and high for the next.
 
 ```bash
 cargo run --release --example native_bench -- --seeds 10 --bug-cap 20000 --only search --depths 10,20
 ```
 
-One worker, seeds 1–10, at most 20,000 schedules per seed. Medians
-over the seeds that found the bug.
+One worker, seeds 1–10, at most 20,000 schedules per seed. Medians over the seeds that
+found the bug.
 
 | Test | Engine | Strategy | found | schedules to bug | ms to bug |
 |---|---|---|---|---|---|
-| tcMultipleClientsWithFailure | Snap Pea | auto | 10/10 | 10 | 37.8 |
-|  | Snap Pea | pct 10 | 10/10 | 1248 | 97.0 |
-|  | Snap Pea | pos | 5/10 | 4120 | 357.2 |
-|  | native | auto | 10/10 | 5 | 3.4 |
-|  | native | pos | 10/10 | 630 | 18.3 |
-|  | native | pct 10 | 10/10 | 628 | 19.5 |
-|  | native | pct 20 | 10/10 | 984 | 31.4 |
-| oneClientThreeServersUnreliable | Snap Pea | auto | 10/10 | 1145 | 1433.5 |
-|  | Snap Pea | pct 10 | 10/10 | 2096 | 1664.2 |
+| tcMultipleClientsWithFailure | Snap Pea | auto | 10/10 | 10 | 36.2 |
+|  | Snap Pea | pct 10 | 10/10 | 1248 | 107.2 |
+|  | Snap Pea | pos | 5/10 | 4120 | 362.3 |
+|  | native | auto | 10/10 | 6 | 3.4 |
+|  | native | pos | 10/10 | 630 | 18.4 |
+|  | native | pct 10 | 10/10 | 628 | 19.1 |
+|  | native | pct 20 | 10/10 | 984 | 30.9 |
+| oneClientThreeServersUnreliable | Snap Pea | auto | 10/10 | 1145 | 1471.6 |
+|  | Snap Pea | pct 10 | 10/10 | 2096 | 1701.2 |
 |  | Snap Pea | pos | 0/10 | – | – |
-|  | native | auto | 10/10 | 1903 | 523.1 |
+|  | native | auto | 10/10 | 1354 | 395.9 |
 |  | native | pos | 0/10 | – | – |
-|  | native | pct 10 | 9/10 | 1720 | 377.3 |
-|  | native | pct 20 | 8/10 | 2382 | 502.6 |
-| oneClientFiveServersUnreliable | Snap Pea | auto | 10/10 | 340 | 877.3 |
-|  | Snap Pea | pct 10 | 10/10 | 664 | 812.7 |
+|  | native | pct 10 | 9/10 | 1720 | 377.4 |
+|  | native | pct 20 | 8/10 | 2382 | 502.7 |
+| oneClientFiveServersUnreliable | Snap Pea | auto | 10/10 | 340 | 931.5 |
+|  | Snap Pea | pct 10 | 10/10 | 664 | 836.3 |
 |  | Snap Pea | pos | 0/10 | – | – |
-|  | native | auto | 10/10 | 1174 | 732.4 |
+|  | native | auto | 10/10 | 439 | 240.3 |
 |  | native | pos | 0/10 | – | – |
-|  | native | pct 10 | 10/10 | 1142 | 511.2 |
-|  | native | pct 20 | 10/10 | 760 | 309.2 |
-| twoClientsThreeServersUnreliable | Snap Pea | auto | 10/10 | 690 | 1266.1 |
-|  | Snap Pea | pct 10 | 10/10 | 1024 | 1344.0 |
+|  | native | pct 10 | 10/10 | 1142 | 500.0 |
+|  | native | pct 20 | 10/10 | 760 | 307.3 |
+| twoClientsThreeServersUnreliable | Snap Pea | auto | 10/10 | 690 | 1276.5 |
+|  | Snap Pea | pct 10 | 10/10 | 1024 | 1344.8 |
 |  | Snap Pea | pos | 0/10 | – | – |
-|  | native | auto | 10/10 | 1167 | 590.7 |
+|  | native | auto | 10/10 | 584 | 277.7 |
 |  | native | pos | 0/10 | – | – |
-|  | native | pct 10 | 10/10 | 434 | 197.2 |
-|  | native | pct 20 | 10/10 | 760 | 245.3 |
+|  | native | pct 10 | 10/10 | 434 | 176.4 |
+|  | native | pct 20 | 10/10 | 757 | 234.7 |
 
-- Neither engine's POS finds any Raft bug in 20,000 schedules. So a quarter of native
-  `auto`'s schedules are spent on a strategy that can't find these bugs, which accounts
-  for part of its gap to Snap Pea's portfolio.
+- Native `auto` needs 1.18×, 1.29× and 0.85× Snap Pea's schedules on the three Raft
+  tests, and 3.7–4.6× less time. On 2PC both find the bug in a handful (6 and 10).
+- Neither engine's POS finds any Raft bug in 20,000 schedules. `--strategy pos` stays
+  available, but `auto` no longer uses it.
 - Native PCT alone at depth 10 or 20 is about as good as Snap Pea's PCT at 10 in
   schedules (better on the two-client test, worse on three servers), and faster in time.
-- On 2PC both engines' `auto` find the bug in a handful of schedules (5 native, 10 Snap
-  Pea); native POS and PCT need about 630.
 - Results stay the same with any number of workers: each schedule's kind and seed come
   from its index.
+
+### Retuning `auto` without POS
+
+With POS in it, `auto` (random, PCT 10, PCT 20, POS) needed 1,903, 1,174 and 1,167
+schedules on the three Raft tests in the table above. Mixes that replace POS, on
+`search_bench` (13 corpus mutants and the 4 hard bugs, 40 seeds, at most 5,000
+schedules; geometric means of median schedules):
+
+| `auto` cycle | Corpus: found | Corpus | Hard: found | Hard bugs |
+|---|---|---|---|---|
+| random, PCT 10, 20, POS (old) | 437/520 | 30.1 | 155/160 | 250.4 |
+| random, PCT 10, 20, 10 | 440/520 | **28.4** | 158/160 | 187.3 |
+| random, PCT 10, 20, 30 | 438/520 | 31.7 | 157/160 | 176.8 |
+| random, PCT 10, 30, 10 | 440/520 | 29.3 | 158/160 | 206.9 |
+| random, PCT 10, 30 | 440/520 | 31.6 | 153/160 | 194.9 |
+| **random, PCT 10, 20, 30, 10 (kept)** | 440/520 | 30.9 | 158/160 | **155.1** |
+
+A 20-seed screen also tried random, PCT 10, 20 (no fourth arm; 247.8 on the hard bugs),
+PCT 5 or 15 as the fourth arm (241.2, 198.6), and random, PCT 10, random, PCT 20 (215.1,
+and it missed 4 of 80). The kept mix improves all three Raft bugs (at 40 seeds, medians
+1,040, 339 and 274 schedules, from 2,022, 826 and 470) and leaves the corpus even: a
+difference that size is within the noise noted below. Deeper PCT helps Raft, whose bug
+needs several orderings forced at once; a second PCT 10 keeps the shallow schedules that
+find most mutants.
 
 ### A benchmark of injected bugs
 
@@ -241,9 +265,9 @@ share found and the geometric mean, over cases, of the median schedules to the b
 counting a miss as twice the cap. Both runners cap their own memory (`--max-rss-mb`,
 3 GB by default) and use at most 4 threads.
 
-With the fixes, one run (20 seeds, at most 5,000 schedules) found 218 of 260 corpus runs,
-geometric mean 30.4 schedules, and 79 of 80 hard-bug runs, geometric mean 250.9
-schedules. Two Raft mutants (lines 435 and 824) were found by no seed.
+With the current `auto`, one run (20 seeds, at most 5,000 schedules) found 220 of 260
+corpus runs, geometric mean 29.3 schedules, and 79 of 80 hard-bug runs, geometric mean
+173.8 schedules. Two Raft mutants (lines 435 and 824) were found by no seed.
 
 The corpus tells strategies apart: several mutants are found by the first random
 schedule but never by PCT or POS, whose unfair schedules skip the liveness temperature
@@ -254,7 +278,7 @@ check; others only by PCT or POS.
 Measured before the announce and seed fixes, so the numbers aren't comparable with the
 ones above, though the variants were compared on equal terms.
 
-`auto` cycles through fixed settings: random, PCT 10, PCT 20, POS, with a skew that
+`auto` then cycled through fixed settings: random, PCT 10, PCT 20, POS, with a skew that
 alternates between low and high each round (a bool takes its unlikely value once in 8,
 and `choose(n)` leans to the fourth power). Drawing settings per schedule instead mixes
 more kinds of schedule, and often beats a single tuned setting elsewhere. Three

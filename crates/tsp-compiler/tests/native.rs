@@ -180,7 +180,7 @@ fn pct_finds_the_raft_bug() {
         panic!("expected the Raft bug with 4 workers, got {c:?}")
     };
     assert_eq!((a.schedules, &b.message), (c.schedules, &d.message));
-    // `auto` mixes random, PCT and POS schedules, and finds it too.
+    // `auto` mixes random and PCT schedules, and finds it too.
     let e = run_with(&src, tc, Engine::Native, 1, 1, Strategy::Auto, 20_000);
     assert!(matches!(e.status, Status::Bug(_)), "{e:?}");
 }

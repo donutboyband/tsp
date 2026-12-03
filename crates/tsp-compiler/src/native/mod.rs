@@ -57,12 +57,12 @@ pub struct Plan {
     length: usize,
 }
 
-/// PCT depths (priority change points per schedule) in `auto`'s cycle.
-pub const PCT_DEPTHS: [usize; 2] = [10, 20];
+/// PCT depths (priority change points per schedule) in `auto`'s cycle, in order.
+pub const PCT_DEPTHS: [usize; 4] = [10, 20, 30, 10];
 
-/// Schedules in one round of `auto`'s cycle: a random schedule, PCT at each of
-/// [`PCT_DEPTHS`], then POS.
-const AUTO_CYCLE: usize = PCT_DEPTHS.len() + 2;
+/// Schedules in one round of `auto`'s cycle: a random schedule, then PCT at each of
+/// [`PCT_DEPTHS`].
+const AUTO_CYCLE: usize = PCT_DEPTHS.len() + 1;
 
 /// `auto`'s skew: a skewed bool takes its unlikely value once in 8, and a skewed
 /// `choose(n)` is the even draw to the fourth power.
@@ -120,8 +120,7 @@ impl Plan {
 
     /// How schedule `i` runs.
     ///
-    /// `auto` cycles through a random schedule, PCT at each of [`PCT_DEPTHS`], and POS,
-    /// and skews every schedule's random choices, low for one round of the cycle and high
+    /// `auto` cycles through a random schedule and PCT at each of [`PCT_DEPTHS`], and skews every schedule's random choices, low for one round of the cycle and high
     /// for the next. Drawing the kind, depth or skew strength per schedule instead was
     /// tried on `search_bench` and was no better (see `bench/NATIVE.md`). The settings
     /// depend only on the index, so the result is the same with any number of workers.
@@ -133,8 +132,7 @@ impl Plan {
             Strategy::Auto => {
                 let kind = match i % AUTO_CYCLE {
                     0 => Kind::Random,
-                    k if k <= PCT_DEPTHS.len() => Kind::Pct(PCT_DEPTHS[k - 1]),
-                    _ => Kind::Pos,
+                    k => Kind::Pct(PCT_DEPTHS[k - 1]),
                 };
                 let skew = run::Skew {
                     high: (i / AUTO_CYCLE) % 2 == 1,

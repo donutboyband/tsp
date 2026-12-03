@@ -53,7 +53,7 @@ cargo build --release
 - `--engine native` (experimental) checks with tsp's own engine instead of Snap Pea: it
   runs the IR directly, with the same specs, liveness rules and trace format. Its
   strategies are `random`, `pct`, `pos` and `auto`. `auto` takes turns between a random
-  schedule, PCT at depths 10 and 20, and POS, and skews each schedule's `$` and `choose` toward low or
+  schedule and PCT at depths 10, 20, 30 and 10, and skews each schedule's `$` and `choose` toward low or
   high values, as Snap Pea's portfolio does. It reproduces every tutorial result
   (`TSP_TEST_ENGINE=native cargo test --test tutorials`), Raft's bug included. A step
   that does more than 1,000,000 units of work (loop iterations, calls, transitions,
