@@ -75,6 +75,6 @@ cat <<'EOF'
 TSP is ready.
   ./target/release/tsp check examples/kyc/kyc.ts     check a model
   ./target/release/tsp --help                        CLI usage (docs/CLI.md has the reference)
-  scripts/check.sh                                   format, lint and test, as CI does
+  scripts/check.sh                                   format, lint and test before committing
 Start with AGENTS.md (orientation) and docs/MODELING.md (writing models).
 EOF

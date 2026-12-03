@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
-# Runs what CI runs (.github/workflows/ci.yml), in order, stopping at the first failure:
-# format, clippy with warnings as errors, the test suite and the TS typecheck.
+# The checks to run before committing (there is no CI), in order, stopping at the first
+# failure: format, clippy with warnings as errors, the test suite, the TS typecheck and the
+# lowering corpus.
 #
 #   scripts/check.sh            # everything
 #   scripts/check.sh --fast     # skip the TS typecheck and the lowering corpus
@@ -19,7 +20,7 @@ for arg in "$@"; do
     --fast) FAST=1 ;;
     --fix) FIX=1 ;;
     -h | --help)
-      sed -n '2,10p' "$0" | sed 's/^# \{0,1\}//'
+      sed -n '2,11p' "$0" | sed 's/^# \{0,1\}//'
       exit 0
       ;;
     *)

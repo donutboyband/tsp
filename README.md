@@ -222,7 +222,7 @@ What the ports had to change, and why:
 
 Robustness: `find ~/code -name '*.ts' | cargo run --release --example corpus` lowers
 arbitrary TS. Over about 29,000 real-world files it reports no panics and no diagnostic
-without a location. CI runs it on the repo and the TypeScript lib files.
+without a location. `scripts/check.sh` runs it on the repo's own TS files.
 
 ## Lowering decisions (worth reviewing)
 

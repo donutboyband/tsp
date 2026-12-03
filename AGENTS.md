@@ -43,7 +43,7 @@ TSP checks a schedule 125–460× faster than `p check` on P's tutorials (see
 ```bash
 scripts/setup.sh            # checks Rust ≥ 1.87, builds target/release/tsp, npm ci, smoke test
 scripts/setup.sh --install  # also cargo-installs tsp onto PATH
-scripts/check.sh            # what CI runs: fmt, clippy -D warnings, tests, TS typecheck, corpus
+scripts/check.sh            # before committing: fmt, clippy -D warnings, tests, TS typecheck, corpus
 scripts/check.sh --fast     # fmt, clippy and tests only
 ```
 
