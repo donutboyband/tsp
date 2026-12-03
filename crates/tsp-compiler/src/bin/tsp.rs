@@ -2,7 +2,7 @@
 //!
 //!   tsp check <file.ts|dir> [--test <name>] [--schedules N] [--max-steps N] [--seed N]
 //!                       [--workers N] [--strategy auto|random|pct|pos] [--engine snappea|native]
-//!                       [--json] [--emit-p <dir>]
+//!                       [--confirm] [--json] [--emit-p <dir>]
 //!   tsp lower <file.ts> [-o out.p]
 //!   tsp list-tests <file.ts> [--json]
 //!
@@ -20,12 +20,15 @@ use tsp_compiler::report;
 
 const USAGE: &str = "usage:
   tsp check <file.ts|dir> [--test <name>] [--schedules N] [--max-steps N] [--seed N] [--workers N]
-            [--strategy auto|random|pct|pos] [--engine snappea|native] [--json] [--emit-p <dir>]
+            [--strategy auto|random|pct|pos] [--engine snappea|native] [--confirm] [--json]
+            [--emit-p <dir>]
   tsp lower <file.ts> [-o out.p]
   tsp list-tests <file.ts> [--json]
 
 --workers N runs N checker threads; 0 means every core. The default is 1 for Snap Pea and
 every core for --engine native (whose results don't depend on the worker count).
+--confirm (with --engine native) replays a bug's schedule on Snap Pea and reports whether
+it fails the same way there.
 
 exit codes: 0 pass, 1 bug found, 2 model or compile error, 3 internal error";
 
@@ -61,6 +64,7 @@ fn parse() -> Result<Args, String> {
     while let Some(arg) = it.next() {
         match arg.as_str() {
             "--json" => a.json = true,
+            "--confirm" => a.opts.confirm = true,
             "--test" => a.opts.test = Some(it.next().ok_or("--test needs a name")?),
             "--schedules" => a.opts.schedules = num(it.next(), "--schedules")?,
             "--max-steps" => a.opts.max_steps = Some(num(it.next(), "--max-steps")?),

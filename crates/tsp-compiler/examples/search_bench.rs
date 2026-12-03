@@ -3,6 +3,7 @@
 //! ```text
 //! cargo run --release --example search_bench -- make-corpus [--per-model 60]
 //! cargo run --release --example search_bench -- run [--seeds 20] [--cap 5000]
+//! cargo run --release --example search_bench -- confirm [--seeds 5] [--cap 5000]
 //!     [--strategy auto|random|pct|pos] [--out results.tsv]
 //! (either takes [--threads N] [--max-rss-mb 3000])
 //! ```
@@ -379,7 +380,8 @@ fn geomean(xs: &[f64]) -> f64 {
     (xs.iter().map(|x| x.max(1.0).ln()).sum::<f64>() / xs.len() as f64).exp()
 }
 
-fn run(seeds: u32, cap: usize, strategy: Strategy, out: Option<String>) {
+/// Every corpus mutant, then the tutorials' hard bugs.
+fn cases() -> Vec<Case> {
     let corpus: Json = serde_json::from_str(
         &std::fs::read_to_string(root().join("bench/search-corpus.json")).expect("corpus"),
     )
@@ -406,6 +408,11 @@ fn run(seeds: u32, cap: usize, strategy: Strategy, out: Option<String>) {
             hard: true,
         });
     }
+    cases
+}
+
+fn run(seeds: u32, cap: usize, strategy: Strategy, out: Option<String>) {
+    let cases = cases();
     let jobs: Vec<(usize, u32)> = (0..cases.len())
         .flat_map(|i| (1..=seeds).map(move |s| (i, s)))
         .collect();
@@ -488,6 +495,69 @@ fn run(seeds: u32, cap: usize, strategy: Strategy, out: Option<String>) {
     );
 }
 
+/// Checks each case with the native engine's `auto` over `seeds` seeds, replays every bug
+/// found on Snap Pea (`--confirm`), and tallies what Snap Pea made of it.
+fn confirm(seeds: u32, cap: usize) {
+    let cases = cases();
+    let jobs: Vec<(usize, u32)> = (0..cases.len())
+        .flat_map(|i| (1..=seeds).map(move |s| (i, s)))
+        .collect();
+    let res = parallel(&jobs, |&(i, seed)| {
+        let out = lower("model.ts", &cases[i].src);
+        let l = out.lowered?;
+        let r = check(
+            &l,
+            &CheckOptions {
+                test: Some(cases[i].test.clone()),
+                schedules: cap,
+                seed,
+                workers: 1,
+                engine: Engine::Native,
+                confirm: true,
+                ..Default::default()
+            },
+        );
+        match r.status {
+            Status::Bug(b) => b.confirmation,
+            _ => None,
+        }
+    });
+    println!("| Case | bugs | confirmed | not confirmed: first note |");
+    println!("|---|---|---|---|");
+    let (mut bugs, mut ok) = (0, 0);
+    let mut why: std::collections::BTreeMap<String, usize> = Default::default();
+    for (i, c) in cases.iter().enumerate() {
+        let rs: Vec<_> = jobs
+            .iter()
+            .zip(&res)
+            .filter(|((j, _), _)| *j == i)
+            .filter_map(|(_, r)| r.as_ref())
+            .collect();
+        let yes = rs.iter().filter(|c| c.confirmed).count();
+        let first = rs
+            .iter()
+            .find(|c| !c.confirmed)
+            .map_or("", |c| c.note.as_str());
+        for c in rs.iter().filter(|c| !c.confirmed) {
+            // Group notes by their start, before any step numbers.
+            let key: String = c
+                .note
+                .split(|ch: char| ch.is_ascii_digit())
+                .next()
+                .unwrap_or("")
+                .into();
+            *why.entry(key).or_default() += 1;
+        }
+        println!("| {} | {} | {yes} | {first} |", c.name, rs.len());
+        bugs += rs.len();
+        ok += yes;
+    }
+    println!("\nConfirmed {ok} of {bugs} bugs ({seeds} seeds, at most {cap} schedules).");
+    for (k, n) in why {
+        println!("- {n}: {k}…");
+    }
+}
+
 fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
     let flag = |name: &str| {
@@ -501,12 +571,16 @@ fn main() {
     watchdog(flag("--max-rss-mb").map_or(3000, |v| v.parse().unwrap()));
     match args.first().map(String::as_str) {
         Some("make-corpus") => make_corpus(flag("--per-model").map_or(60, |v| v.parse().unwrap())),
+        Some("confirm") => confirm(
+            flag("--seeds").map_or(5, |v| v.parse().unwrap()),
+            flag("--cap").map_or(5000, |v| v.parse().unwrap()),
+        ),
         Some("run") => run(
             flag("--seeds").map_or(20, |v| v.parse().unwrap()),
             flag("--cap").map_or(5000, |v| v.parse().unwrap()),
             flag("--strategy").map_or(Strategy::Auto, |v| v.parse().unwrap()),
             flag("--out"),
         ),
-        _ => eprintln!("usage: search_bench make-corpus [--per-model 60] | run [--seeds 20] [--cap 5000] [--strategy auto] [--out file.tsv]"),
+        _ => eprintln!("usage: search_bench make-corpus [--per-model 60] | run [--seeds 20] [--cap 5000] [--strategy auto] [--out file.tsv] | confirm [--seeds 5] [--cap 5000]"),
     }
 }

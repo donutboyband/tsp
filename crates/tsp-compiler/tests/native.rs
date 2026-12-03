@@ -302,3 +302,34 @@ fn floats_compare_as_in_p() {
     assert_eq!(outcome(&theirs), "pass");
     assert_eq!(outcome(&ours), outcome(&theirs));
 }
+
+/// Native bugs replay on Snap Pea (`--confirm`) and fail the same way there: an
+/// assertion, and liveness bugs at the end of a schedule and from a hot spec.
+#[test]
+fn native_bugs_confirm_on_snappea() {
+    for (model, test) in [
+        ("twoPhaseCommit.ts", "tcMultipleClientsNoFailure"),
+        ("twoPhaseCommit.ts", "tcMultipleClientsWithFailure"),
+        ("failureDetector.ts", "tcTest_FailureDetector"),
+    ] {
+        let out = lower("model.ts", &tutorial(model));
+        let l = out.lowered.expect("lowers");
+        let r = check(
+            &l,
+            &CheckOptions {
+                test: Some(test.into()),
+                schedules: 5000,
+                seed: 1,
+                workers: 2,
+                engine: Engine::Native,
+                confirm: true,
+                ..Default::default()
+            },
+        );
+        let Status::Bug(b) = &r.status else {
+            panic!("{test}: expected a bug, got {r:?}")
+        };
+        let c = b.confirmation.as_ref().expect("confirmed or not");
+        assert!(c.confirmed, "{test}: {}", c.note);
+    }
+}

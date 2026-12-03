@@ -323,6 +323,49 @@ Checks and their
 workers run on 64 MB stacks, so the depth limit trips before the stack overflows, even
 in a debug build.
 
+## Confirming native bugs on Snap Pea
+
+`tsp check --engine native --confirm` replays the schedule of a bug the native engine
+finds on Snap Pea and says whether it fails the same way (`crates/tsp-compiler/src/native/confirm.rs`).
+The native engine records the schedule's decisions: which machine stepped and how (ran
+its start state, handled an event, made a send or create seen) and every `$` and
+`choose`. A Snap Pea scheduling strategy then steers a Snap Pea run along them. Snap Pea
+stops at each send and create where a native step runs a whole handler, so at each point
+the strategy runs the machine of the next native step, checks that it is at the matching
+kind of point (and that a send goes to the same machine), and hands out each machine's
+choices in order. The decisions it made then replay through Snap Pea's own `Replay`
+strategy, and the bug it reports is compared with the native one (kind, machine,
+message without source locations; a native index or key error matches the .NET
+exception Snap Pea reports for it).
+
+```bash
+cargo run --release --example search_bench -- confirm --seeds 5 --cap 5000
+```
+
+Over the corpus and the hard bugs (5 seeds each, native `auto`), the first run confirmed
+44 of 75 bugs. The misses were three semantic gaps and two reporting ones, all now fixed
+except the last:
+
+- Snap Pea's specs see a send when the machine reaches it, a step before the event is
+  queued; native showed it to them only when it was queued. Native now matches.
+- Native named an unhandled event's state in the message (Snap Pea reports it
+  separately), and reported a runtime error inside a module function with no machine
+  (Snap Pea names the machine that called it). Both now match.
+- Index and key errors are reported as the .NET exceptions P throws on Snap Pea; the
+  comparison treats them as the same failure.
+- **Not fixed:** native sets and maps iterate in sorted order, Snap Pea's in insertion
+  order (as .NET's `HashSet` does). A loop over a set sends in a different order, and
+  `choose` from a set picks a different element for the same index. Raft's View loops
+  over its server sets, so long Raft schedules drift apart.
+
+With the fixes, **64 of 75 bugs confirm**: all 55 corpus bugs
+and 2PC's. The 11 that don't are all in the hard Raft tests: 9 schedules can't be
+followed (a send from the View goes to a different server) and 2 reach the same
+assertion with different log values. Both come from set iteration order.
+
+The search measurements above were taken before the send-timing change, which changes
+when specs see sends.
+
 ## Skewed choices, and why not cycle detection
 
 Snap Pea's `auto` finds the failure detector's liveness bug without a cycle. A timer that

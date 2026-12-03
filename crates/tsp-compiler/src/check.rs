@@ -20,6 +20,9 @@ pub struct CheckOptions {
     pub workers: usize,
     pub strategy: Strategy,
     pub engine: Engine,
+    /// With the native engine: replay a bug it finds on Snap Pea, to confirm it
+    /// ([`Bug::confirmation`]).
+    pub confirm: bool,
 }
 
 /// Which checker runs the model.
@@ -88,6 +91,7 @@ impl Default for CheckOptions {
             workers: 1,
             strategy: Strategy::Auto,
             engine: Engine::Snappea,
+            confirm: false,
         }
     }
 }
@@ -117,6 +121,18 @@ pub struct Bug {
     pub state: Option<String>,
     pub location: Option<Location>,
     pub trace: Vec<TraceStep>,
+    /// For a native bug checked with [`CheckOptions::confirm`]: what Snap Pea made of
+    /// the same schedule.
+    pub confirmation: Option<Confirmation>,
+}
+
+/// Snap Pea's verdict on a schedule the native engine found a bug in.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Confirmation {
+    /// Snap Pea found the same bug (kind, spec or machine, and message) in it.
+    pub confirmed: bool,
+    /// What Snap Pea found, or why the schedule couldn't be followed.
+    pub note: String,
 }
 
 #[derive(Debug, Clone)]
@@ -279,11 +295,23 @@ pub fn check(lowered: &Lowered, opts: &CheckOptions) -> CheckReport {
     if let Some(n) = opts.max_steps {
         copts.steps = snappea::checker::runtime::StepBounds::from_unfair(n);
     }
-    let workers = opts.workers.max(1);
+    run_snappea(lowered, &analysis, tc, &copts, opts.workers, start)
+}
+
+/// Runs Snap Pea on test `tc` with `copts`, and reports in TS terms.
+pub(crate) fn run_snappea(
+    lowered: &Lowered,
+    analysis: &snappea::sema::Analysis,
+    tc: &snappea::sema::TestCase,
+    copts: &CheckerOptions,
+    workers: usize,
+    start: Instant,
+) -> CheckReport {
+    let workers = workers.max(1);
     let pool = WorkerPool::new(workers);
     let checker = Checker::new(&analysis.program);
     let mut sink = Vec::<String>::new();
-    if let Err(e) = checker.announce(tc, &copts, &mut sink) {
+    if let Err(e) = checker.announce(tc, copts, &mut sink) {
         return CheckReport::error(
             Some(tc.name.clone()),
             vec![Diagnostic::bare("tsp/checker", e)],
@@ -293,7 +321,7 @@ pub fn check(lowered: &Lowered, opts: &CheckOptions) -> CheckReport {
     let parts = std::thread::scope(|s| {
         let handles: Vec<_> = (0..workers)
             .map(|i| {
-                let (prog, tc, copts, pool) = (&analysis.program, tc, &copts, &pool);
+                let (prog, tc, copts, pool) = (&analysis.program, tc, copts, &pool);
                 s.spawn(move || {
                     Checker::new(prog).explore(tc, copts, pool, i, &mut Vec::<String>::new())
                 })
@@ -317,7 +345,7 @@ pub fn check(lowered: &Lowered, opts: &CheckOptions) -> CheckReport {
             }
         }
     }
-    let result = checker.finish(tc, &copts, explorations);
+    let result = checker.finish(tc, copts, explorations);
     let r = &result.report;
     let schedules = r.explored_fair_schedules + r.explored_unfair_schedules;
     let status = if r.num_bugs == 0 {
@@ -468,6 +496,7 @@ fn bug(lowered: &Lowered, result: &snappea::checker::engine::CheckResult) -> Bug
         state: state.filter(|s| s != INIT_STATE),
         location,
         trace,
+        confirmation: None,
     }
 }
 

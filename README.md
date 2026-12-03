@@ -60,7 +60,10 @@ cargo build --release
   sends) without reaching a scheduling point, or calls nested 1,000 deep, stops the
   schedule with an error instead of hanging, as Snap Pea's work bound does. `--max-steps N`
   means what it does for Snap Pea: N steps for PCT and POS schedules, 10N for random ones
-  (default N = 10,000). Snap Pea stays the default and the reference.
+  (default N = 10,000). Snap Pea stays the default and the reference: `--confirm` replays
+  a native bug's schedule on Snap Pea and reports whether it fails the same way there.
+  Native sets and maps iterate in sorted order, Snap Pea's in insertion order, so a model
+  that loops over a set (or `choose`s from one) can't always be confirmed.
 - Human output shows the first 40 and last 60 steps of a long trace (a liveness bug can run
   to the step bound); `--json` always has the full trace.
 

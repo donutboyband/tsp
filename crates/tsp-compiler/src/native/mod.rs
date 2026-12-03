@@ -10,6 +10,7 @@
 
 pub mod code;
 pub mod compile;
+pub mod confirm;
 pub mod memo;
 pub mod run;
 pub mod value;
@@ -307,6 +308,7 @@ fn check_here(lowered: &Lowered, opts: &CheckOptions) -> CheckReport {
     }
     // Replay the buggy schedule, recording its steps.
     let mut rt = plan.run(&code, test, opts.seed, found, true);
+    let decisions = rt.decisions.take().unwrap_or_default();
     let bug = rt
         .bug
         .take()
@@ -330,18 +332,26 @@ fn check_here(lowered: &Lowered, opts: &CheckOptions) -> CheckReport {
             location: loc(s.span),
         })
         .collect();
+    let mut bug = Bug {
+        kind: bug.kind.to_string(),
+        message: bug.message,
+        // The machine's type, as Snap Pea reports it; the trace names the instance.
+        machine: bug
+            .machine
+            .map(|m| m.split('(').next().unwrap_or_default().to_string()),
+        state: bug.state,
+        location: loc(bug.span),
+        trace,
+        confirmation: None,
+    };
+    if opts.confirm {
+        let fair = plan.settings(found).kind == Kind::Random;
+        bug.confirmation = Some(confirm::on_snappea(
+            lowered, opts, &test_name, &decisions, fair, &bug,
+        ));
+    }
     CheckReport {
-        status: Status::Bug(Box::new(Bug {
-            kind: bug.kind.to_string(),
-            message: bug.message,
-            // The machine's type, as Snap Pea reports it; the trace names the instance.
-            machine: bug
-                .machine
-                .map(|m| m.split('(').next().unwrap_or_default().to_string()),
-            state: bug.state,
-            location: loc(bug.span),
-            trace,
-        })),
+        status: Status::Bug(Box::new(bug)),
         test_case: Some(test_name),
         schedules: found + 1,
         duration_ms: start.elapsed().as_millis(),

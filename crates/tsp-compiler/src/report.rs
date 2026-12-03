@@ -2,7 +2,9 @@
 //!
 //! JSON schema (stable; `schemaVersion` changes on breaking edits):
 //! `{ schemaVersion, status: "pass"|"bug"|"error", file, testCase, schedules, durationMs,
-//!    bug?: { kind, message, machine, state, location, trace: [step] }, diagnostics: [diag] }`
+//!    bug?: { kind, message, machine, state, location, trace: [step],
+//!            confirmation?: { confirmed, note } }, diagnostics: [diag] }`
+//! (`confirmation` only with `--confirm`.)
 
 use serde_json::{json, Value};
 
@@ -70,6 +72,11 @@ pub fn json(file: &str, index: &LineIndex, r: &CheckReport) -> Value {
     });
     if !bug.is_null() {
         v["bug"] = bug;
+    }
+    if let Status::Bug(b) = &r.status {
+        if let Some(c) = &b.confirmation {
+            v["bug"]["confirmation"] = json!({ "confirmed": c.confirmed, "note": c.note });
+        }
     }
     v
 }
@@ -140,9 +147,23 @@ pub fn human(file: &str, index: &LineIndex, r: &CheckReport, color: bool) -> Str
                 ));
             }
             out.push_str(&format!(
-                "{dim}found after {} schedules ({} ms){reset}\n\ntrace:\n",
+                "{dim}found after {} schedules ({} ms){reset}\n",
                 r.schedules, r.duration_ms
             ));
+            if let Some(c) = &b.confirmation {
+                if c.confirmed {
+                    out.push_str(&format!(
+                        "{green}confirmed by Snap Pea:{reset} {}\n",
+                        c.note
+                    ));
+                } else {
+                    out.push_str(&format!(
+                        "{red}{bold}not confirmed by Snap Pea:{reset} {}\n",
+                        c.note
+                    ));
+                }
+            }
+            out.push_str("\ntrace:\n");
             let width = b.trace.len().to_string().len();
             // A liveness bug's trace can run to the step bound: show its start and its end.
             let (head, tail) = (TRACE_HEAD, TRACE_TAIL);
