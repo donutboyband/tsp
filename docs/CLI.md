@@ -5,7 +5,8 @@ The `tsp` binary is built from `crates/tsp-compiler` (`cargo build --release` pu
 
 ```
 tsp check <file.ts|dir> [--test <name>] [--schedules N] [--max-steps N] [--seed N]
-          [--workers N] [--strategy auto|random|pct|pos] [--json] [--emit-p <dir>]
+          [--workers N] [--strategy auto|random|pct|pos] [--pct-depth N] [--json]
+          [--emit-p <dir>]
 tsp lower <file.ts> [-o out.p]
 tsp list-tests <file.ts> [--json]
 ```
@@ -26,17 +27,19 @@ prints the failing schedule as a trace, at TS locations.
 | `--seed N` | 0 | Seed for the schedule generator. The same seed, schedules and strategy give the same result. |
 | `--workers N` | 0 (every core) | Checker threads. The result (bug, schedule index, trace) doesn't depend on it. |
 | `--strategy` | `auto` | How schedules are chosen; see below. |
+| `--pct-depth N` | 10 | PCT's priority change points per schedule. `auto` uses N, 2N, 3N and N. |
 | `--json` | off | Machine-readable output on stdout (see below). |
 | `--emit-p <dir>` | off | Also write each model as P source to `<dir>/<stem>.p`. Checking doesn't use it. |
 
 ### Strategies
 
-- `auto`: takes turns between a random schedule and PCT at depths 10, 20, 30 and 10, and
+- `auto`: takes turns between a random schedule and PCT at depths 10, 20, 30 and 10
+  (with `--pct-depth N`: N, 2N, 3N, N), and
   skews each schedule's `chooseBool`/`choose` toward low or high values, so some
   schedules are full of injected faults and others free of them. Use this unless you are
   measuring something.
 - `random`: independent uniformly random schedules.
-- `pct`: PCT with 10 priority change points per schedule (random machine priorities that
+- `pct`: PCT with 10 priority change points per schedule (`--pct-depth`) (random machine priorities that
   change at random steps). Good at deep orderings.
 - `pos`: partial order sampling (random priorities per pending action, redrawn for the
   actions that race with the one that ran).
@@ -106,8 +109,8 @@ One report object for a single test, or an array of them for several. Schema ver
 
 - `Location`: `{ file, line, column, endLine, endColumn }` (1-based).
 - `Step`: `{ step, kind, machine, state, event, target, payload, text, location }`.
-  `kind` is one of `create`, `enter`, `send`, `dequeue`, `raise`, `announce`, `monitor`,
-  `halt`, `bug`. `payload` is the event payload as JSON (enum values as their names,
+  `kind` is one of `create`, `enter`, `send`, `dequeue`, `receive` (an event a handler
+  waiting in `ctx.receive` takes), `raise`, `announce`, `monitor`, `halt`, `bug`. `payload` is the event payload as JSON (enum values as their names,
   machines as `"Name(id)"`); `text` is the one-line description the human output shows.
 - `Diagnostic`: `{ severity, code, message, help, location }`. `code` is stable
   (`tsp/no-async`, `tsp/unknown-event`, ...).
@@ -128,9 +131,10 @@ With several tests, the worst result wins (3 > 2 > 1 > 0).
 ## `tsp lower`
 
 Prints the model as P source (or writes it to `-o out.p`). For reading, or for use with
-P's own tools; `tsp check` doesn't need it. A `waiting` state prints as an ordinary
-state: P expresses the same wait with `receive` inside a handler. Exits 2 with diagnostics if the model doesn't
-lower.
+P's own tools; `tsp check` doesn't need it. `ctx.receive` prints as P's `receive`; a
+`waiting` state prints as an ordinary state. Names P reserves get a `tsp_` prefix, and a
+union member P can't share (one in several unions, or named like an event) is printed as
+`<Union>_<member>`. Exits 2 with diagnostics if the model doesn't lower.
 
 ## `tsp list-tests`
 
@@ -145,6 +149,7 @@ tsp check model.ts --test tcRetry --schedules 20000
 tsp check model.ts --json | jq '.bug.trace[-5:]'   # the last steps of a failing trace
 tsp check model.ts --seed 7 --workers 1            # reproduce a run exactly
 tsp check model.ts --strategy pct --max-steps 2000 # deep orderings, shorter schedules
+tsp check model.ts --strategy pct --pct-depth 30   # bugs that need more reorderings
 ```
 
 In CI, run `tsp check <dir> --json` and fail on a non-zero exit code; the JSON has

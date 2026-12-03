@@ -1,4 +1,0 @@
-invalid/reserved_field.ts:4:37: error[tsp/reserved]: `state` is a reserved word in P, so it can't name a field
-4 | export const E = events<{ Status: { state: Mode } }>();
-  |                                     ^^^^^
-  help: rename the field, e.g. `state_` or a more specific name

@@ -57,7 +57,7 @@ compiler and checker are pure Rust.
 |---|---|
 | `crates/tsp-compiler/src/lower.rs` | The big one (~5k lines): collects declarations, enforces the subset, lowers handlers to IR, emits P and a line map. A whitelist: anything it can't lower is a located error. |
 | `crates/tsp-compiler/src/ir.rs` | The typed IR: machines, specs, states, handlers, statements, expressions, each with its TS span. |
-| `crates/tsp-compiler/src/native/` | The engine. `code.rs` resolves IR to indexed code; `compile.rs` turns bodies into closures; `run.rs` runs one schedule; `mod.rs` plans strategies and runs schedules across workers; `value.rs` and `slots.rs` are P values (copy-on-write; sets and maps in P's slot order); `memo.rs` caches pure calls. |
+| `crates/tsp-compiler/src/native/` | The engine. `split.rs` cuts bodies at each `receive` into blocks; `code.rs` resolves IR to indexed code; `compile.rs` turns bodies into closures; `run.rs` runs one schedule; `mod.rs` plans strategies and runs schedules across workers; `value.rs` and `slots.rs` are P values (copy-on-write; sets and maps in P's slot order); `memo.rs` caches pure calls. |
 | `crates/tsp-compiler/src/check.rs` | `CheckOptions`, `Strategy`, and the report types (`CheckReport`, `Bug`, `TraceStep`). |
 | `crates/tsp-compiler/src/report.rs` | Human and JSON output. `diag.rs`: diagnostics and TS locations. `subset.rs`: rejection messages. `ty.rs`: types and P reserved words. `p.rs`: P printer. |
 | `crates/tsp-compiler/src/bin/tsp.rs` | The CLI. |

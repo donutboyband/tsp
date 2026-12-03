@@ -50,6 +50,8 @@ not proof: "no bugs in 10,000 schedules" is strong evidence, not a guarantee.
 | `ctx.new(M, { var: v })` | Create a machine, setting some of its vars; returns its `MachineId`. |
 | `ctx.goto("S")` | Leave the handler and move to state `S` (runs `exit`, then `S`'s `entry`). |
 | `ctx.raise("Ev", payload)` | Leave the handler and handle `Ev` now, before the inbox. |
+| `const r = ctx.receive("Ev")` | Wait here, in the middle of the handler, for `Ev`, and take its payload (P's `receive`). |
+| `ctx.receive({ A: (a) => {...}, B: () => {...} })` | Wait for the first of several events and run its case. |
 | `ctx.halt()` | Stop this machine; later events to it are dropped. |
 | `ctx.chooseBool()`, `ctx.choose(n)`, `ctx.choose(collection)` | Nondeterminism: the checker explores the alternatives. |
 | `ctx.assert(cond, message)` | Fail the check when `cond` is false. |
@@ -66,11 +68,20 @@ from. An event that arrives in a state with no handler for it, and that the stat
 `ignore` or `defer`, is an **unhandled-event** bug. `defer` leaves it in the inbox for a
 later state; `ignore` drops it.
 
-A machine that has to wait for a reply (P's blocking `receive`) waits in a state marked
-`waiting: true`, which handles the reply and defers anything that must wait. If a run
-ends, with no machine able to run, while a machine is still in a `waiting` state, that's
-a **deadlock** bug: the reply never came. A machine idle in an ordinary state at the end
-of a run is fine.
+A machine that has to wait for a reply calls `ctx.receive`, P's blocking `receive`. The
+handler stops there and goes on when the event arrives, with its locals as they were;
+until then every other event stays queued (even ones the state ignores), and the state's
+exit and entry don't run. It works anywhere in a state's entry or event handler: in an
+`if`, a `switch` and in `while` and `for…of` loops. Write it as a statement, or as the
+whole value of a `const`, `let` or assignment (`const r = ctx.receive("Reply")`); with
+several events, pass an object of cases. A `return` inside a case isn't allowed, since in
+P it would end the whole handler; a `goto` in a case ends the handler as anywhere else.
+Exit handlers, ctx helpers and specs can't receive.
+
+If a run ends, with no machine able to run, while a machine is waiting in a `receive`,
+that's a **deadlock** bug: the reply never came. A state marked `waiting: true` counts the
+same way, for models that wait in a state of their own instead. A machine idle in an
+ordinary state at the end of a run is fine.
 
 Specs see the events they `observe`, from sends and announces, synchronously. A spec that
 is in a `hot` state when the run ends, or that stays hot forever, is a **liveness** bug.
@@ -90,9 +101,11 @@ is in a `hot` state when the run ends, or that stays hot forever, is a **livenes
 | `ReadonlyMap<K, V>` | P `map`. `.size`, `.has(k)`, `m.get(k)!`, `getOr(m, k, d)`, `.keys()`, `.values()`. |
 
 Data is immutable in the TS, as P values are copied on assignment. Change a collection
-with the helpers, which return a new one: `put(m, k, v)`, `add(s, v)`, `remove(c, k)`,
-`append(a, v)`, and store it with `ctx.update`. The compiler turns
-`ctx.update({ m: put(ctx.vars.m, k, v) })` into an in-place update, so it is cheap.
+with the helpers, which return a new one: `put(m, k, v)` (or `put(a, i, v)` to replace
+an array element), `add(s, v)`, `remove(c, k)`, `append(a, v)`, and store it with
+`ctx.update`. The compiler turns `ctx.update({ m: put(ctx.vars.m, k, v) })` into an
+in-place update, so it is cheap. `new Set<T>([...])` (or from any array or set) and
+`new Map<K, V>([[k, v], ...])` start a collection with entries.
 
 Sets and maps iterate in P's order (insertion order, with freed slots reused), and
 `choose` over them picks by that order.
@@ -103,6 +116,18 @@ Handlers and helpers can use `const`/`let`, `if`/`else`, `switch` (no fall-throu
 `while`, `for (const x of ...)`, `break`/`continue`, ternaries, arithmetic, comparisons,
 `&&`/`||`/`!`, template literals and `Math.trunc`. `console.log` is accepted, but the
 engine doesn't show its output yet.
+
+**Module consts** can be any value a handler could compute without `ctx`: literals,
+arithmetic on other consts, arrays, objects, sets and maps with entries, calls to helper
+functions. Each use stands for the const's value, so `const QUORUM = Math.trunc(N / 2) + 1`
+works wherever a number does. Annotate one (`const IDS: ReadonlyArray<number> = [...]`)
+when its type can't be read from the value.
+
+**Shared vars:** `vars` may name a module const that holds an object, spread one
+(`vars: { ...COMMON, extra: 0 }`), or call a helper function that returns one, so
+machines with the same vars declare them once. A var's type comes from
+`machine(E)<Vars, States>(...)` if given, else from its initial value (`as` where that
+isn't enough, e.g. `[] as ReadonlyArray<number>`).
 
 **Named handlers** are module-level functions used as a state's handler, typed with
 `MachineCtx<typeof E, Vars, States>` and `Payload<typeof E, "Ev">`. **Ctx helpers** are
@@ -118,14 +143,18 @@ exceptions, mutation of vars or collections, `??` and optional chaining, destruc
 declarations, C-style `for`, `do…while`, interfaces, generic helpers, `any`, and module
 state other than `const` declarations.
 
+Names are free: a model may use P's reserved words (`state`, `scenario`, `start`, ...) and
+reuse a string in several unions (`"Off"` in both `Light` and `Mode`). The P output
+prefixes or qualifies them.
+
 ## Patterns
 
 - **Lossy network:** in the receiver, `if (ctx.chooseBool()) { /* drop */ } else { send }`.
   Bound the drops with a counter var if a spec needs eventual progress: unbounded drops
   can starve any retry, which shows up as a liveness bug.
-- **Request and reply:** send the request, `goto` a `waiting: true` state that handles the
-  reply (and `defer`s other requests if they must wait). A lost reply then shows up as a
-  deadlock without writing a spec for it.
+- **Request and reply:** send the request, then `const r = ctx.receive("Reply")` and go on
+  in the same handler. A lost reply then shows up as a deadlock without writing a spec
+  for it. To gather several replies, receive in a loop.
 - **Timer:** a machine that answers `StartTimer` with `Timeout`. The checker decides when
   it fires relative to everything else, which is exactly the race you want to test.
 - **Crash:** a machine that can `ctx.halt()` on a nondeterministic choice, or a failure
@@ -180,8 +209,5 @@ schedules are much longer than they need to be.
   inline; building the inner map in a `const` first copies it.
 - **`ctx.new(M, {...})` must pass the same fields everywhere it creates `M`**, since a P
   machine has one constructor payload type.
-- **P's reserved words can't name** a machine, state, event, test, function or object
-  field (`state` is the usual one); the error says so. Vars and locals that collide are
-  renamed silently.
 - **`m.get(k)` needs `!`** (a missing key fails the run) **or `getOr(m, k, fallback)`**,
   since plain `get` may be `undefined`.

@@ -117,6 +117,32 @@ pub struct Body {
     /// Locals, all declared up front (P's rule), starting at their type's default.
     pub locals: Vec<(String, Ty)>,
     pub stmts: Vec<Stmt>,
+    /// Continuation blocks, entered by `Jump` and `Suspend`. Empty in lowered code: the
+    /// engine's receive pass ([`crate::native::split`]) makes them.
+    pub blocks: Vec<Vec<Stmt>>,
+    /// The waits `Suspend` names: for each, the events it takes.
+    pub suspends: Vec<Vec<Resume>>,
+}
+
+/// One case of a `receive`.
+#[derive(Debug, Clone, PartialEq)]
+pub struct RecvCase {
+    pub event: String,
+    /// The payload's name and type, for an event that has one.
+    pub param: Option<(String, Ty)>,
+    pub body: Vec<Stmt>,
+    pub span: TsSpan,
+}
+
+/// How a suspended handler resumes on one event.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Resume {
+    pub event: String,
+    /// The local that gets the payload.
+    pub param: Option<String>,
+    /// The block that runs next.
+    pub block: u32,
+    pub span: TsSpan,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -180,6 +206,14 @@ pub enum StmtKind {
     Site(u32),
     /// An expression run for its effect: a call or `new`.
     Expr(Expr),
+    /// P's `receive`: waits, inside the handler, for the first queued event among the
+    /// cases (others stay queued), runs that case, and goes on after the statement.
+    Receive(Vec<RecvCase>),
+    /// Engine only (made from `Receive`): continue at a block of the body.
+    Jump(u32),
+    /// Engine only (made from `Receive`): stop the handler until one of
+    /// `Body::suspends[i]`'s events arrives.
+    Suspend(u32),
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -233,8 +267,8 @@ pub enum Expr {
     /// A string, as text (no format escapes).
     Str(String),
     Null,
-    /// A member of an enum.
-    Enum(String),
+    /// A member of an enum: the enum, the member.
+    Enum(String, String),
     /// The default value of a type (0, false, "", null, empty collection, all-default tuple).
     Default(Ty),
     /// A local or parameter.
@@ -282,7 +316,12 @@ impl Expr {
     pub fn is_simple(&self) -> bool {
         matches!(
             self,
-            Expr::Local(_) | Expr::Var(_) | Expr::This | Expr::Bool(_) | Expr::Enum(_) | Expr::Null
+            Expr::Local(_)
+                | Expr::Var(_)
+                | Expr::This
+                | Expr::Bool(_)
+                | Expr::Enum(..)
+                | Expr::Null
         )
     }
 }
@@ -300,6 +339,11 @@ impl Stmt {
                 }
             }
             StmtKind::While(_, b) | StmtKind::Foreach(_, _, b) => f(b),
+            StmtKind::Receive(cases) => {
+                for c in cases {
+                    f(&mut c.body);
+                }
+            }
             _ => {}
         }
     }

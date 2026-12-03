@@ -75,6 +75,20 @@ export interface Ctx<M extends EventMap, V, S extends string> extends BaseCtx<M,
    * `return`, nothing after it runs.
    */
   halt(): never;
+  /**
+   * Waits here, in the middle of the handler, for `event`, and gives its payload (P
+   * `receive`). Until it arrives every other event stays queued, and the handler goes on
+   * with its locals intact. Write it as a statement, or as the whole value of a `const`,
+   * `let` or assignment. If the run ends with the machine still waiting, because no
+   * machine can run, the checker reports a deadlock. Not in exit handlers or ctx helpers.
+   */
+  receive<K extends EventName<M>>(event: K): M[K];
+  /**
+   * Waits for the first of several events and runs its case:
+   * `ctx.receive({ Ok: (r) => { ... }, Failed: () => { ... } })`. A `return` in a case
+   * isn't allowed (in P it would end the whole handler).
+   */
+  receive(cases: ReceiveCases<M>): void;
   /** Tells spec monitors about an event without sending it (P `announce`). */
   announce<K extends EventName<M>>(event: K, ...payload: PayloadArgs<M, K>): void;
   /** Creates a machine (P `new`). `init` sets some of its variables before it starts. */
@@ -112,6 +126,11 @@ export type SpecMachineCtx<E extends Events<any>, V, S extends string> = SpecCtx
 
 /** The payload type of event `K`: `Payload<typeof E, "Ping">`. */
 export type Payload<E extends Events<any>, K extends keyof EventsOf<E>> = EventsOf<E>[K];
+
+/** The cases of `ctx.receive({...})`: event name → what to do with its payload. */
+export type ReceiveCases<M extends EventMap> = {
+  [K in EventName<M>]?: (e: M[K]) => void;
+};
 
 type Handlers<M extends EventMap, C> = {
   [K in EventName<M>]?: (ctx: C, e: M[K]) => void;
@@ -188,9 +207,15 @@ export function test(_config: TestConfig): TestDef {
 
 // Immutable collection helpers. Each returns a new collection.
 
-/** `m` with `k` set to `v`. */
-export function put<K, V>(m: ReadonlyMap<K, V>, k: K, v: V): ReadonlyMap<K, V> {
-  return new Map(m).set(k, v);
+/** `m` with `k` set to `v`, or array `a` with element `i` replaced by `v` (`i` must be in range). */
+export function put<K, V>(m: ReadonlyMap<K, V>, k: K, v: V): ReadonlyMap<K, V>;
+export function put<T>(a: ReadonlyArray<T>, i: number, v: T): ReadonlyArray<T>;
+export function put(c: any, k: any, v: any): any {
+  if (Array.isArray(c)) {
+    if (k < 0 || k >= c.length) throw new RangeError(`index ${k} is out of range`);
+    return c.map((x, i) => (i === k ? v : x));
+  }
+  return new Map(c).set(k, v);
 }
 
 /** `s` with `v` added. */

@@ -15,7 +15,7 @@ use oxc_parser::Parser;
 use oxc_span::{GetSpan, SourceType};
 
 use crate::diag::{Diagnostic, LineIndex, TsSpan};
-use crate::ir::{self, Arm, BinOp, Body, Expr, Stmt, StmtKind, UnOp};
+use crate::ir::{self, Arm, BinOp, Body, Expr, RecvCase, Stmt, StmtKind, UnOp};
 use crate::subset;
 use crate::ty::{Ty, P_KEYWORDS};
 
@@ -156,7 +156,9 @@ struct VarDecl<'a> {
     name: String,
     pname: String,
     ty: Ty,
+    /// The initial value, or (with `field`) an object whose field it is.
     init: &'a Expression<'a>,
+    field: Option<String>,
     span: TsSpan,
 }
 
@@ -220,6 +222,13 @@ struct HelperSig {
     ret: Ty,
 }
 
+/// A module-level const value: its initializer is lowered wherever the const is used.
+struct ConstDecl<'a> {
+    init: &'a Expression<'a>,
+    ty: Option<&'a TSTypeAnnotation<'a>>,
+    span: TsSpan,
+}
+
 struct FuncDecl<'a> {
     name: String,
     span: TsSpan,
@@ -256,7 +265,8 @@ struct Module<'a> {
     forced_sites: RefCell<HashSet<usize>>,
     /// Aliases used as a machine's state-name type; they don't become P enums by themselves.
     state_aliases: HashSet<String>,
-    consts: HashMap<String, (Expr, Ty)>,
+    /// Module-level consts other than model declarations, inlined where they're used.
+    consts: HashMap<String, ConstDecl<'a>>,
     /// Fields passed to `ctx.new(M, {...})`, per machine: the first call's fields and span.
     init_fields: RefCell<HashMap<String, (Vec<String>, TsSpan)>>,
     /// Enums whose values are printed (templates, console.log): each gets a name function.
@@ -369,14 +379,6 @@ impl<'a> Module<'a> {
         self.funcs.iter().find(|f| f.name == name)
     }
 
-    fn enum_of_member(&self, member: &str) -> Option<String> {
-        self.enums
-            .borrow()
-            .iter()
-            .find(|(_, ms)| ms.iter().any(|m| m == member))
-            .map(|(n, _)| n.clone())
-    }
-
     fn enum_members(&self, name: &str) -> Vec<String> {
         self.enums
             .borrow()
@@ -429,9 +431,6 @@ impl<'a> Module<'a> {
                                 ));
                                 return None;
                             };
-                            if !self.field_name_ok(&name, p.key.span().into()) {
-                                return None;
-                            }
                             let ty =
                                 self.resolve(&ann.type_annotation, &format!("{hint}_{name}"))?;
                             fields.push((name, ty));
@@ -457,7 +456,7 @@ impl<'a> Module<'a> {
             }
             TSType::TSUnionType(u) => self.resolve_union(u, span, hint),
             TSType::TSLiteralType(l) => match &l.literal {
-                TSLiteral::StringLiteral(s) => self.enum_for(vec![js(s.value)], hint, span),
+                TSLiteral::StringLiteral(s) => self.enum_for(vec![js(s.value)], hint),
                 _ => {
                     self.err(Diagnostic::error(
                         "tsp/type",
@@ -555,7 +554,7 @@ impl<'a> Module<'a> {
             }
         }
         if !strings.is_empty() && others.is_empty() && !has_null {
-            return self.enum_for(strings, hint, span);
+            return self.enum_for(strings, hint);
         }
         if has_null && strings.is_empty() && others.len() == 1 {
             let inner = self.resolve(others[0], hint)?;
@@ -576,8 +575,6 @@ impl<'a> Module<'a> {
         None
     }
 
-    /// The enum with exactly `members`, created if new. P enum members are global, so a
-    /// member may belong to only one enum.
     /// When `t` is a handler's ctx type (`Ctx`, `SpecCtx`, `MachineCtx`, `SpecMachineCtx`, or
     /// an alias of one), the aliases it names as state names.
     fn ctx_type(&self, t: &TSType<'a>, depth: usize) -> Option<Vec<String>> {
@@ -612,25 +609,9 @@ impl<'a> Module<'a> {
         }
     }
 
-    /// Object fields become P tuple fields, which can't be P reserved words.
-    fn field_name_ok(&self, name: &str, span: TsSpan) -> bool {
-        if P_KEYWORDS.contains(&name) {
-            self.err(
-                Diagnostic::error(
-                    "tsp/reserved",
-                    span,
-                    format!("`{name}` is a reserved word in P, so it can't name a field"),
-                )
-                .help(format!(
-                    "rename the field, e.g. `{name}_` or a more specific name"
-                )),
-            );
-            return false;
-        }
-        true
-    }
-
-    fn enum_for(&self, mut members: Vec<String>, hint: &str, span: TsSpan) -> Option<Ty> {
+    /// The enum with exactly `members`, created if new. A member may be in several enums:
+    /// the P printer qualifies the members P can't share.
+    fn enum_for(&self, mut members: Vec<String>, hint: &str) -> Option<Ty> {
         let mut seen = HashSet::new();
         members.retain(|m| seen.insert(m.clone()));
         let mut sorted = members.clone();
@@ -640,27 +621,6 @@ impl<'a> Module<'a> {
             s.sort();
             if s == sorted {
                 return Some(Ty::Enum(name.clone()));
-            }
-        }
-        for m in &members {
-            if let Some(other) = self.enum_of_member(m) {
-                self.err(
-                    Diagnostic::error(
-                        "tsp/enum-overlap",
-                        span,
-                        format!("\"{m}\" is also a member of the string union `{other}`, and P enum members must be unique"),
-                    )
-                    .help(format!("declare one `type` alias for the shared union and reuse it, or rename \"{m}\" in one of them")),
-                );
-                return None;
-            }
-            if !is_p_ident(m) {
-                self.err(Diagnostic::error(
-                    "tsp/enum-member",
-                    span,
-                    format!("\"{m}\" isn't a valid P identifier, so it can't be an enum member"),
-                ));
-                return None;
             }
         }
         let name = if hint.is_empty() {
@@ -793,13 +753,28 @@ impl<'a> Module<'a> {
                 let _ = self.resolve(&a.type_annotation, a.id.name.as_str());
             }
         }
-        // Globals that locals must not shadow.
+        // Globals that locals must not shadow, and the consts (before any declaration
+        // that uses one).
         for (d, _) in &decls {
             match d {
                 Declaration::VariableDeclaration(v) => {
                     for decl in &v.declarations {
                         if let BindingPattern::BindingIdentifier(id) = &decl.id {
                             self.globals.insert(id.name.as_str().to_string());
+                            if let (Some(init), VariableDeclarationKind::Const, false) =
+                                (&decl.init, v.kind, v.declare)
+                            {
+                                if !is_model_decl(init) {
+                                    self.consts.insert(
+                                        id.name.as_str().to_string(),
+                                        ConstDecl {
+                                            init,
+                                            ty: decl.type_annotation.as_deref(),
+                                            span: decl.span.into(),
+                                        },
+                                    );
+                                }
+                            }
                         }
                     }
                 }
@@ -835,7 +810,6 @@ impl<'a> Module<'a> {
                 };
             }
         }
-        self.check_names();
         self.check_references();
     }
 
@@ -974,17 +948,11 @@ impl<'a> Module<'a> {
     }
 
     fn collect_const(&mut self, name: String, span: TsSpan, init: &'a Expression<'a>) {
+        if !is_model_decl(init) {
+            return; // a value, collected with the globals and checked with the bodies
+        }
         let e = strip_parens(init);
         match e {
-            Expression::NumericLiteral(n) if n.value.fract() == 0.0 => {
-                self.consts.insert(name, (Expr::Int(n.value as i64), Ty::Int));
-            }
-            Expression::BooleanLiteral(b) => {
-                self.consts.insert(name, (Expr::Bool(b.value), Ty::Bool));
-            }
-            Expression::StringLiteral(s) => {
-                self.consts.insert(name, (Expr::Str(js(s.value)), Ty::Str));
-            }
             Expression::CallExpression(c) => {
                 if callee_ident(c) == Some("events") {
                     self.collect_events(name, c);
@@ -993,7 +961,11 @@ impl<'a> Module<'a> {
                 } else if let Expression::CallExpression(inner) = strip_parens(&c.callee) {
                     match callee_ident(inner) {
                         Some(kind @ ("machine" | "spec")) => {
-                            let ev = inner.arguments.first().and_then(arg_expr).and_then(ident_name);
+                            let ev = inner
+                                .arguments
+                                .first()
+                                .and_then(arg_expr)
+                                .and_then(ident_name);
                             if !ev.is_some_and(|n| self.events_bindings.contains(n)) {
                                 self.err(
                                     Diagnostic::error("tsp/events", inner.span, format!("`{kind}(...)` takes the model's events"))
@@ -1005,17 +977,9 @@ impl<'a> Module<'a> {
                         }
                         _ => self.err(Diagnostic::error("tsp/module", span, "unknown declaration")),
                     }
-                } else {
-                    self.err(
-                        Diagnostic::error("tsp/module", c.span, "a module-level const must be a model declaration or a literal")
-                            .help("use events<...>(), machine(E)({...}), spec(E)({...}), test({...}), or a number/string/boolean literal"),
-                    );
                 }
             }
-            _ => self.err(
-                Diagnostic::error("tsp/module", e.span(), "a module-level const must be a model declaration or a literal")
-                    .help("use events<...>(), machine(E)({...}), spec(E)({...}), test({...}), or a number/string/boolean literal"),
-            ),
+            _ => unreachable!("is_model_decl"),
         }
     }
 
@@ -1319,38 +1283,25 @@ impl<'a> Module<'a> {
         e: &'a Expression<'a>,
         declared: Option<&[(String, Ty)]>,
     ) {
-        let Expression::ObjectExpression(obj) = strip_parens(e) else {
-            self.err(Diagnostic::error(
-                "tsp/vars",
-                e.span(),
-                "`vars` must be an object literal of initial values",
-            ));
+        let mut entries = Vec::new();
+        if !self.var_entries(e, &mut entries, 0) {
             return;
-        };
-        for p in &obj.properties {
-            let ObjectPropertyKind::ObjectProperty(p) = p else {
-                self.err(Diagnostic::error(
-                    "tsp/vars",
-                    p.span(),
-                    "spread and methods aren't allowed in `vars`",
-                ));
-                continue;
-            };
-            let Some(name) = key_name(&p.key) else {
-                self.err(Diagnostic::error(
-                    "tsp/vars",
-                    p.span,
-                    "computed keys aren't allowed in `vars`",
-                ));
-                continue;
-            };
+        }
+        for (name, init, field, span) in entries {
             let hint = format!("{}_{}", md.name, name);
             let ty = match declared.and_then(|d| d.iter().find(|(f, _)| *f == name)) {
                 Some((_, t)) => t.clone(),
                 None => {
-                    let Some(ty) = self.init_type(&p.value, &hint) else {
-                        continue;
+                    let ty = match &field {
+                        None => self.init_type(init, &hint),
+                        Some(f) => match self.init_type(init, &hint) {
+                            Some(Ty::Tuple(fs)) => {
+                                fs.into_iter().find(|(n, _)| n == f).map(|(_, t)| t)
+                            }
+                            _ => None,
+                        },
                     };
+                    let Some(ty) = ty else { continue };
                     ty
                 }
             };
@@ -1363,9 +1314,95 @@ impl<'a> Module<'a> {
                 name,
                 pname,
                 ty,
-                init: &p.value,
-                span: p.span.into(),
+                init,
+                field,
+                span,
             });
+        }
+    }
+
+    /// The vars an initializer gives, in order: an object literal (its spreads included),
+    /// a module const holding one, or a call to a module function that returns an object
+    /// (each var is then a field of the result). A later entry replaces an earlier one of
+    /// the same name, as in JS.
+    #[allow(clippy::type_complexity)]
+    fn var_entries(
+        &self,
+        e: &'a Expression<'a>,
+        out: &mut Vec<(String, &'a Expression<'a>, Option<String>, TsSpan)>,
+        depth: usize,
+    ) -> bool {
+        let push =
+            |out: &mut Vec<(String, &'a Expression<'a>, Option<String>, TsSpan)>,
+             entry: (String, &'a Expression<'a>, Option<String>, TsSpan)| {
+                out.retain(|(n, ..)| *n != entry.0);
+                out.push(entry);
+            };
+        let bad = |this: &Self, sp: Span| {
+            this.err(
+                Diagnostic::error("tsp/vars", sp, "`vars` must be an object of initial values")
+                    .help("write an object literal (it may spread a module const), name a module const that holds one, or call a module function that returns one"),
+            );
+            false
+        };
+        if depth > 16 {
+            return bad(self, e.span());
+        }
+        match strip_parens(e) {
+            Expression::ObjectExpression(obj) => {
+                for p in &obj.properties {
+                    match p {
+                        ObjectPropertyKind::ObjectProperty(p) => {
+                            let Some(name) = key_name(&p.key) else {
+                                self.err(Diagnostic::error(
+                                    "tsp/vars",
+                                    p.span,
+                                    "computed keys aren't allowed in `vars`",
+                                ));
+                                continue;
+                            };
+                            push(out, (name, &p.value, None, p.span.into()));
+                        }
+                        ObjectPropertyKind::SpreadProperty(sp) => {
+                            if !self.var_entries(&sp.argument, out, depth + 1) {
+                                return false;
+                            }
+                        }
+                        other => {
+                            self.err(Diagnostic::error(
+                                "tsp/vars",
+                                other.span(),
+                                "methods aren't allowed in `vars`",
+                            ));
+                        }
+                    }
+                }
+                true
+            }
+            Expression::TSAsExpression(a) => self.var_entries(&a.expression, out, depth + 1),
+            Expression::TSSatisfiesExpression(a) => self.var_entries(&a.expression, out, depth + 1),
+            Expression::Identifier(id) => match self.consts.get(id.name.as_str()) {
+                Some(c) => self.var_entries(c.init, out, depth + 1),
+                None => bad(self, id.span),
+            },
+            Expression::CallExpression(c) => {
+                let Some(f) = callee_ident(c).and_then(|n| self.func(n)) else {
+                    return bad(self, c.span);
+                };
+                let Ty::Tuple(fields) = &f.ret else {
+                    self.err(Diagnostic::error(
+                        "tsp/vars",
+                        c.span,
+                        format!("`{}` must return an object to give `vars`", f.name),
+                    ));
+                    return false;
+                };
+                for (n, _) in fields {
+                    push(out, (n.clone(), e, Some(n.clone()), c.span.into()));
+                }
+                true
+            }
+            other => bad(self, other.span()),
         }
     }
 
@@ -1401,12 +1438,25 @@ impl<'a> Module<'a> {
                         return None;
                     };
                     let k = key_name(&p.key)?;
-                    if !self.field_name_ok(&k, p.key.span().into()) {
-                        return None;
-                    }
                     fields.push((k.clone(), self.init_type(&p.value, &format!("{hint}_{k}"))?));
                 }
                 Some(Ty::Tuple(fields))
+            }
+            Expression::Identifier(id) if self.consts.contains_key(id.name.as_str()) => {
+                let c = &self.consts[id.name.as_str()];
+                match c.ty {
+                    Some(a) => self.resolve(&a.type_annotation, hint),
+                    None => self.init_type(c.init, hint),
+                }
+            }
+            Expression::CallExpression(c)
+                if callee_ident(c).and_then(|n| self.func(n)).is_some() =>
+            {
+                Some(self.func(callee_ident(c).unwrap()).unwrap().ret.clone())
+            }
+            Expression::ArrayExpression(a) if !a.elements.is_empty() => {
+                let first = a.elements[0].as_expression()?;
+                Some(Ty::Seq(Box::new(self.init_type(first, hint)?)))
             }
             Expression::NullLiteral(n) => {
                 self.err(
@@ -1437,11 +1487,6 @@ impl<'a> Module<'a> {
             .map(|a| a.params.iter().collect())
             .unwrap_or_default();
         match callee {
-            "Map" | "Set" if !n.arguments.is_empty() => {
-                self.err(Diagnostic::error("tsp/collection", span, format!("`new {callee}(...)` with initial entries isn't supported yet"))
-                    .help(format!("start from `new {callee}<...>()` and add entries in the initial state's entry")));
-                None
-            }
             "Map" if targs.len() == 2 => {
                 let k = self.resolve(targs[0], hint)?;
                 Some(Ty::Map(
@@ -1703,55 +1748,6 @@ impl<'a> Module<'a> {
         }
     }
 
-    /// Rejects declaration names P can't use: reserved words, and enum members that clash
-    /// with an event (P puts both in one scope).
-    fn check_names(&self) {
-        let reserved = |name: &str, what: &str, span: TsSpan| {
-            if P_KEYWORDS.contains(&name) {
-                self.err(
-                    Diagnostic::error(
-                        "tsp/reserved",
-                        span,
-                        format!("`{name}` is a reserved word in P, so it can't name a {what}"),
-                    )
-                    .help("rename it"),
-                );
-            }
-        };
-        for e in &self.events {
-            reserved(&e.name, "event", e.span);
-        }
-        for m in &self.machines {
-            reserved(&m.name, if m.is_spec { "spec" } else { "machine" }, m.span);
-            for s in &m.states {
-                reserved(&s.name, "state", s.span);
-            }
-        }
-        for f in &self.funcs {
-            reserved(&f.name, "function", f.span);
-        }
-        for t in &self.tests {
-            reserved(&t.name, "test", t.span);
-        }
-        for (en, members) in self.enums.borrow().iter() {
-            for m in members {
-                if P_KEYWORDS.contains(&m.as_str()) {
-                    let span: TsSpan = self
-                        .aliases
-                        .get(en)
-                        .map(|a| a.span.into())
-                        .unwrap_or_default();
-                    self.err(Diagnostic::error("tsp/reserved", span, format!("\"{m}\" is a reserved word in P, so it can't be a member of `{en}`"))
-                        .help("rename the string"));
-                }
-                if let Some(e) = self.event(m) {
-                    self.err(Diagnostic::error("tsp/name-clash", e.span, format!("event `{m}` has the same name as a member of the string union `{en}`"))
-                        .help("P puts events and enum members in one scope; rename the event or the string"));
-                }
-            }
-        }
-    }
-
     /// A function that takes a ctx must be a handler of some state or called by one.
     fn check_unused_ctx_fns(&self) {
         let called: HashSet<String> = self
@@ -1904,6 +1900,15 @@ impl<'a> Module<'a> {
         let mut bodies = HashMap::new();
         let mut init_bodies = HashMap::new();
         let mut func_bodies = HashMap::new();
+        // Each const once, so a bad one is reported even if nothing uses it.
+        let mut consts: Vec<(&String, TsSpan)> =
+            self.consts.iter().map(|(n, c)| (n, c.span)).collect();
+        consts.sort_by_key(|(_, sp)| sp.start);
+        for (n, sp) in consts {
+            let mut cx = FnCx::new(self, None);
+            cx.cur = Some(sp);
+            let _ = cx.const_value(n, sp, None);
+        }
         for f in &self.funcs {
             let mut cx = FnCx::new(self, None);
             cx.ret = Some(f.ret.clone());
@@ -1932,7 +1937,7 @@ impl<'a> Module<'a> {
                     .map(|(_, f)| ("entry".to_string(), f))
                     .chain(s.exit.iter().map(|(_, f)| ("exit".to_string(), f)))
                 {
-                    if let Some(b) = self.lower_handler(m, &s.name, *f, None) {
+                    if let Some(b) = self.lower_handler(m, &s.name, *f, None, slot == "exit") {
                         bodies.insert((m.name.clone(), s.name.clone(), slot), b);
                     }
                 }
@@ -1940,7 +1945,7 @@ impl<'a> Module<'a> {
                     let Some(ev) = self.event(&h.event) else {
                         continue;
                     };
-                    if let Some(b) = self.lower_handler(m, &s.name, h.f, Some(ev)) {
+                    if let Some(b) = self.lower_handler(m, &s.name, h.f, Some(ev), false) {
                         bodies.insert(
                             (m.name.clone(), s.name.clone(), format!("on:{}", h.event)),
                             b,
@@ -2054,9 +2059,11 @@ impl<'a> Module<'a> {
         state: &str,
         f: FnRef<'a>,
         ev: Option<&EventDecl>,
+        exit: bool,
     ) -> Option<Body> {
         let mut cx = FnCx::new(self, Some(m));
         cx.state = Some(state.to_string());
+        cx.in_exit = exit;
         let params = f.params();
         let max = if ev.is_some() { 2 } else { 1 };
         if params.items.len() > max || params.rest.is_some() {
@@ -2091,85 +2098,7 @@ impl<'a> Module<'a> {
         }
         let mut param = None;
         if let (Some(p), Some(ev)) = (params.items.get(1), ev) {
-            if ev.payload == Ty::Void {
-                self.err(Diagnostic::error(
-                    "tsp/handler",
-                    p.span,
-                    format!("event `{}` has no payload", ev.name),
-                ));
-                return None;
-            }
-            match &p.pattern {
-                BindingPattern::BindingIdentifier(id) => {
-                    let n = id.name.as_str();
-                    let pn = cx.fresh(n);
-                    cx.bind(
-                        n,
-                        Binding {
-                            e: local(&pn),
-                            ty: ev.payload.clone(),
-                            mutable: false,
-                        },
-                    );
-                    param = Some((pn, ev.payload.clone()));
-                }
-                BindingPattern::ObjectPattern(obj) => {
-                    let Ty::Tuple(fields) = &ev.payload else {
-                        self.err(Diagnostic::error(
-                            "tsp/handler",
-                            p.span,
-                            "only object payloads can be destructured",
-                        ));
-                        return None;
-                    };
-                    let pn = cx.fresh("payload");
-                    for prop in &obj.properties {
-                        let (Some(k), BindingPattern::BindingIdentifier(local)) =
-                            (key_name(&prop.key), &prop.value)
-                        else {
-                            self.err(Diagnostic::error(
-                                "tsp/handler",
-                                prop.span,
-                                "write `{ field }` or `{ field: name }`",
-                            ));
-                            return None;
-                        };
-                        let Some((_, t)) = fields.iter().find(|(f, _)| *f == k) else {
-                            self.err(Diagnostic::error(
-                                "tsp/handler",
-                                prop.span,
-                                format!("the payload has no field `{k}`"),
-                            ));
-                            return None;
-                        };
-                        cx.bind(
-                            local.name.as_str(),
-                            Binding {
-                                e: Expr::Field(Expr::Local(pn.clone()).boxed(), k),
-                                ty: t.clone(),
-                                mutable: false,
-                            },
-                        );
-                    }
-                    if obj.rest.is_some() {
-                        self.err(Diagnostic::error(
-                            "tsp/handler",
-                            p.span,
-                            "rest patterns aren't supported",
-                        ));
-                        return None;
-                    }
-                    param = Some((pn, ev.payload.clone()));
-                }
-                _ => {
-                    self.err(Diagnostic::error(
-                        "tsp/handler",
-                        p.span,
-                        "write `(ctx, e)` or `(ctx, { field })`",
-                    ));
-                    return None;
-                }
-            }
+            param = Some(cx.bind_event_param(p, ev)?);
         }
         match f {
             FnRef::Arrow(a) => match &a.body {
@@ -2204,12 +2133,18 @@ impl<'a> Module<'a> {
         let mut cx = FnCx::new(self, Some(m));
         let mut any = false;
         for v in &m.vars {
-            if is_default_init(v.init) {
+            if v.field.is_none() && is_default_init(v.init) {
                 continue;
             }
             cx.cur = Some(v.span);
-            if let Some(pe) = cx.expr(v.init, Some(&v.ty)) {
-                cx.push(StmtKind::Assign(Expr::Var(v.pname.clone()), pe.e));
+            let value = match &v.field {
+                None => cx.expr(v.init, Some(&v.ty)).map(|pe| pe.e),
+                Some(f) => cx
+                    .expr(v.init, None)
+                    .map(|pe| Expr::Field(pe.e.boxed(), f.clone())),
+            };
+            if let Some(e) = value {
+                cx.push(StmtKind::Assign(Expr::Var(v.pname.clone()), e));
                 any = true;
             }
         }
@@ -2438,6 +2373,20 @@ impl<'a> Module<'a> {
     }
 }
 
+/// Whether a module const's initializer declares part of the model (`events`, `test`,
+/// `machine(E)(...)`, `spec(E)(...)`) rather than a value.
+fn is_model_decl(e: &Expression) -> bool {
+    let Expression::CallExpression(c) = strip_parens(e) else {
+        return false;
+    };
+    match callee_ident(c) {
+        Some("events" | "test") => true,
+        Some(_) => false,
+        None => matches!(strip_parens(&c.callee), Expression::CallExpression(inner)
+            if matches!(callee_ident(inner), Some("machine" | "spec"))),
+    }
+}
+
 fn is_p_ident(s: &str) -> bool {
     let mut c = s.chars();
     matches!(c.next(), Some(ch) if ch.is_ascii_alphabetic() || ch == '_')
@@ -2516,6 +2465,12 @@ struct FnCx<'m, 'a> {
     state: Option<String>,
     /// Lowering a ctx helper: a P function, which can't change state.
     in_helper: bool,
+    /// Module consts being lowered, innermost last (to catch a const that uses itself).
+    const_stack: Vec<String>,
+    /// Lowering an exit handler, which can't wait in a `receive`.
+    in_exit: bool,
+    /// `receive` cases being lowered: a `return` there would only leave the case in TS.
+    in_case: usize,
 }
 
 impl<'m, 'a> FnCx<'m, 'a> {
@@ -2547,6 +2502,9 @@ impl<'m, 'a> FnCx<'m, 'a> {
             loops: 0,
             state: None,
             in_helper: false,
+            const_stack: Vec::new(),
+            in_exit: false,
+            in_case: 0,
             failed: false,
             poisoned: HashSet::new(),
         }
@@ -2670,6 +2628,7 @@ impl<'m, 'a> FnCx<'m, 'a> {
             param,
             locals: self.locals,
             stmts,
+            ..Default::default()
         }
     }
 
@@ -2863,6 +2822,10 @@ impl<'m, 'a> FnCx<'m, 'a> {
                 }
             }
             Statement::ForOfStatement(f) => self.for_of(f),
+            Statement::ReturnStatement(_) if self.in_case > 0 => self.err(
+                Diagnostic::error("tsp/receive", span, "`return` in a receive case would only leave the case in TS, but in P it ends the handler")
+                    .help("use if/else inside the case, or set a flag and act on it after the receive"),
+            ),
             Statement::ReturnStatement(r) => match (&r.argument, self.ret.clone()) {
                 (None, _) => self.push(StmtKind::Return(None)),
                 (Some(a), Some(rt)) if rt != Ty::Void => {
@@ -2986,6 +2949,49 @@ impl<'m, 'a> FnCx<'m, 'a> {
                 self.poisoned.insert(name.to_string());
                 continue;
             };
+            if let Some(c) = self.receive_call(init) {
+                // `const r = ctx.receive("E")`: the local takes the payload.
+                let ev_ty = c
+                    .arguments
+                    .first()
+                    .and_then(arg_expr)
+                    .and_then(string_lit)
+                    .and_then(|n| self.m.event(&n))
+                    .map(|e| e.payload.clone());
+                let ty = want.clone().or(ev_ty).unwrap_or(Ty::Void);
+                if ty == Ty::Void {
+                    // Reported by receive_one (no payload, or not one event name).
+                    let _ = self.receive_one(c, Some(Expr::Null));
+                    self.failed = true;
+                    self.poisoned.insert(name.to_string());
+                    continue;
+                }
+                let pn = self.local(name, ty.clone());
+                match self.receive_one(c, Some(local(&pn))) {
+                    Some(t) => {
+                        if !t.fits(&ty) {
+                            self.err(Diagnostic::error(
+                                "tsp/type-mismatch",
+                                init.span(),
+                                format!("expected {}, found {}", ty.ts(), t.ts()),
+                            ));
+                        }
+                    }
+                    None => {
+                        self.poisoned.insert(name.to_string());
+                        continue;
+                    }
+                }
+                self.bind(
+                    name,
+                    Binding {
+                        e: local(&pn),
+                        ty,
+                        mutable,
+                    },
+                );
+                continue;
+            }
             let Some(pe) = self.expr(init, want.as_ref()) else {
                 self.poisoned.insert(name.to_string());
                 continue;
@@ -3276,6 +3282,20 @@ impl<'m, 'a> FnCx<'m, 'a> {
                 let Some(b) = self.assign_target(&a.left) else {
                     return;
                 };
+                if let (AssignmentOperator::Assign, Some(c)) =
+                    (a.operator, self.receive_call(&a.right))
+                {
+                    if let Some(t) = self.receive_one(c, Some(b.e.clone())) {
+                        if !t.fits(&b.ty) {
+                            self.err(Diagnostic::error(
+                                "tsp/type-mismatch",
+                                a.right.span(),
+                                format!("expected {}, found {}", b.ty.ts(), t.ts()),
+                            ));
+                        }
+                    }
+                    return;
+                }
                 // `x = append(x, v)` and friends update the local in place.
                 if a.operator == AssignmentOperator::Assign {
                     if let Some(stmt) = self.local_in_place(&b, &a.right) {
@@ -3444,6 +3464,289 @@ impl<'m, 'a> FnCx<'m, 'a> {
         }
     }
 
+    /// Binds an event handler's (or receive case's) payload parameter `(e)` or
+    /// `({ field })`, and gives the parameter's P name and type.
+    fn bind_event_param(
+        &mut self,
+        p: &'a FormalParameter<'a>,
+        ev: &EventDecl,
+    ) -> Option<(String, Ty)> {
+        if ev.payload == Ty::Void {
+            self.err(Diagnostic::error(
+                "tsp/handler",
+                p.span,
+                format!("event `{}` has no payload", ev.name),
+            ));
+            return None;
+        }
+        match &p.pattern {
+            BindingPattern::BindingIdentifier(id) => {
+                let n = id.name.as_str();
+                let pn = self.fresh(n);
+                self.bind(
+                    n,
+                    Binding {
+                        e: local(&pn),
+                        ty: ev.payload.clone(),
+                        mutable: false,
+                    },
+                );
+                Some((pn, ev.payload.clone()))
+            }
+            BindingPattern::ObjectPattern(obj) => {
+                let Ty::Tuple(fields) = &ev.payload else {
+                    self.err(Diagnostic::error(
+                        "tsp/handler",
+                        p.span,
+                        "only object payloads can be destructured",
+                    ));
+                    return None;
+                };
+                let pn = self.fresh("payload");
+                for prop in &obj.properties {
+                    let (Some(k), BindingPattern::BindingIdentifier(l)) =
+                        (key_name(&prop.key), &prop.value)
+                    else {
+                        self.err(Diagnostic::error(
+                            "tsp/handler",
+                            prop.span,
+                            "write `{ field }` or `{ field: name }`",
+                        ));
+                        return None;
+                    };
+                    let Some((_, t)) = fields.iter().find(|(f, _)| *f == k) else {
+                        self.err(Diagnostic::error(
+                            "tsp/handler",
+                            prop.span,
+                            format!("the payload has no field `{k}`"),
+                        ));
+                        return None;
+                    };
+                    self.bind(
+                        l.name.as_str(),
+                        Binding {
+                            e: Expr::Field(Expr::Local(pn.clone()).boxed(), k),
+                            ty: t.clone(),
+                            mutable: false,
+                        },
+                    );
+                }
+                if obj.rest.is_some() {
+                    self.err(Diagnostic::error(
+                        "tsp/handler",
+                        p.span,
+                        "rest patterns aren't supported",
+                    ));
+                    return None;
+                }
+                Some((pn, ev.payload.clone()))
+            }
+            _ => {
+                self.err(Diagnostic::error(
+                    "tsp/handler",
+                    p.span,
+                    "write `(ctx, e)` or `(ctx, { field })`",
+                ));
+                None
+            }
+        }
+    }
+
+    /// `c` if it is a `ctx.receive(...)` call.
+    fn receive_call(&self, e: &'a Expression<'a>) -> Option<&'a CallExpression<'a>> {
+        match strip_parens(e) {
+            Expression::CallExpression(c)
+                if self.ctx_path(&c.callee).is_some_and(|p| p == ["receive"]) =>
+            {
+                Some(c)
+            }
+            _ => None,
+        }
+    }
+
+    /// Whether this body may wait in a `receive`: a machine's entry or event handler.
+    fn receive_allowed(&mut self, span: TsSpan) -> bool {
+        let why = if self.is_spec() {
+            "a spec observes events as they happen, so it can't wait for one"
+        } else if self.in_helper {
+            "a ctx helper is a P function, which can't wait; receive in the handler that calls it"
+        } else if self.in_exit {
+            "an exit handler runs while the machine changes state, so it can't wait"
+        } else if self.state.is_none() {
+            "only a state's entry or event handler can wait"
+        } else {
+            return true;
+        };
+        self.err(Diagnostic::error(
+            "tsp/receive",
+            span,
+            format!("ctx.receive isn't allowed here: {why}"),
+        ));
+        false
+    }
+
+    /// `ctx.receive("E")`: waits for `E`, and stores its payload in `into` if given.
+    /// Gives the payload type.
+    fn receive_one(&mut self, c: &'a CallExpression<'a>, into: Option<Expr>) -> Option<Ty> {
+        let span: TsSpan = c.span.into();
+        if !self.receive_allowed(span) {
+            return None;
+        }
+        if c.arguments.len() != 1 {
+            self.err(
+                Diagnostic::error("tsp/receive", span, "ctx.receive takes one event name, or an object of cases")
+                    .help("to wait for any of several events, write `ctx.receive({ A: (a) => { ... }, B: () => { ... } })`"),
+            );
+            return None;
+        }
+        let ev = self.event_arg(c, 0)?;
+        let (param, body) = match (&ev.payload, into) {
+            (Ty::Void, Some(_)) => {
+                self.err(Diagnostic::error(
+                    "tsp/receive",
+                    span,
+                    format!("event `{}` has no payload to store", ev.name),
+                ));
+                return None;
+            }
+            (t, Some(target)) => {
+                let n = self.fresh("payload");
+                let assign = Stmt {
+                    span: Some(span),
+                    kind: StmtKind::Assign(target, local(&n)),
+                };
+                (Some((n, t.clone())), vec![assign])
+            }
+            (_, None) => (None, Vec::new()),
+        };
+        self.cur = Some(span);
+        self.push(StmtKind::Receive(vec![RecvCase {
+            event: ev.name.clone(),
+            param,
+            body,
+            span,
+        }]));
+        Some(ev.payload.clone())
+    }
+
+    /// `ctx.receive({ A: (a) => { ... }, B: () => { ... } })`: waits for the first of the
+    /// events and runs its case.
+    fn receive_cases(&mut self, c: &'a CallExpression<'a>, obj: &'a ObjectExpression<'a>) {
+        let span: TsSpan = c.span.into();
+        if !self.receive_allowed(span) {
+            return;
+        }
+        let mut cases: Vec<RecvCase> = Vec::new();
+        for p in &obj.properties {
+            let ObjectPropertyKind::ObjectProperty(p) = p else {
+                self.err(Diagnostic::error(
+                    "tsp/receive",
+                    p.span(),
+                    "write `Event: (e) => { ... }`",
+                ));
+                return;
+            };
+            let Some(name) = key_name(&p.key) else {
+                self.err(Diagnostic::error(
+                    "tsp/receive",
+                    p.span,
+                    "case names must be event names",
+                ));
+                return;
+            };
+            let Some(ev) = self.m.event(&name) else {
+                self.err(Diagnostic::error(
+                    "tsp/unknown-event",
+                    p.key.span(),
+                    format!("no event named `{name}`"),
+                ));
+                return;
+            };
+            if cases.iter().any(|x| x.event == name) {
+                self.err(Diagnostic::error(
+                    "tsp/receive",
+                    p.span,
+                    format!("`{name}` has two cases"),
+                ));
+                return;
+            }
+            let (params, body): (
+                &'a FormalParameters<'a>,
+                Result<&'a FunctionBody<'a>, &'a Expression<'a>>,
+            ) = match strip_parens(&p.value) {
+                Expression::ArrowFunctionExpression(a) if !a.r#async => (
+                    &a.params,
+                    match &a.body {
+                        ArrowFunctionBody::FunctionBody(b) => Ok(b),
+                        other => Err(other.as_expression().expect("expression body")),
+                    },
+                ),
+                Expression::FunctionExpression(f)
+                    if !f.r#async && !f.generator && f.body.is_some() =>
+                {
+                    (&f.params, Ok(f.body.as_ref().expect("checked")))
+                }
+                other => {
+                    self.err(Diagnostic::error(
+                        "tsp/receive",
+                        other.span(),
+                        "a case is an arrow function: `(e) => { ... }`",
+                    ));
+                    return;
+                }
+            };
+            if params.items.len() > 1 || params.rest.is_some() {
+                self.err(Diagnostic::error(
+                    "tsp/receive",
+                    params.span,
+                    "a case takes the event's payload: `(e) => ...` or `() => ...`",
+                ));
+                return;
+            }
+            self.scopes.push(HashMap::new());
+            let loops = std::mem::replace(&mut self.loops, 0);
+            self.in_case += 1;
+            self.open();
+            let param = match params.items.first() {
+                Some(fp) => self.bind_event_param(fp, ev),
+                None => None,
+            };
+            let ok = params.items.is_empty() || param.is_some();
+            if ok {
+                match body {
+                    Ok(b) => self.stmts(&b.statements),
+                    Err(e) => {
+                        self.cur = Some(e.span().into());
+                        self.expr_stmt(e);
+                    }
+                }
+            }
+            let stmts = self.close();
+            self.in_case -= 1;
+            self.loops = loops;
+            self.scopes.pop();
+            if !ok {
+                return;
+            }
+            cases.push(RecvCase {
+                event: name,
+                param,
+                body: stmts,
+                span: p.span.into(),
+            });
+        }
+        if cases.is_empty() {
+            self.err(Diagnostic::error(
+                "tsp/receive",
+                span,
+                "ctx.receive needs at least one case",
+            ));
+            return;
+        }
+        self.cur = Some(span);
+        self.push(StmtKind::Receive(cases));
+    }
+
     fn call_stmt(&mut self, c: &'a CallExpression<'a>) {
         let span: TsSpan = c.span.into();
         if let Some(path) = self.ctx_path(&c.callee).filter(|p| p.len() == 1) {
@@ -3469,6 +3772,14 @@ impl<'m, 'a> FnCx<'m, 'a> {
                 return;
             }
             match op.as_str() {
+                "receive" => match c.arguments.first().and_then(arg_expr).map(strip_parens) {
+                    Some(Expression::ObjectExpression(obj)) if c.arguments.len() == 1 => {
+                        self.receive_cases(c, obj)
+                    }
+                    _ => {
+                        self.receive_one(c, None);
+                    }
+                },
                 "send" => {
                     let Some(target) = c.arguments.first().and_then(arg_expr) else {
                         self.err(Diagnostic::error("tsp/send", span, "ctx.send(target, event, payload)"));
@@ -3977,6 +4288,17 @@ impl<'m, 'a> FnCx<'m, 'a> {
                     vv.e,
                 ))
             }
+            ("put", Ty::Seq(t)) => {
+                if !need(2, self) {
+                    return None;
+                }
+                let i = self.expr(args[0], Some(&Ty::Int))?;
+                let vv = self.expr(args[1], Some(t))?;
+                Some(StmtKind::Assign(
+                    Expr::Index(target.clone().boxed(), i.e.boxed()),
+                    vv.e,
+                ))
+            }
             ("add", Ty::Set(t)) => {
                 if !need(1, self) {
                     return None;
@@ -4270,7 +4592,10 @@ impl<'m, 'a> FnCx<'m, 'a> {
                 let v = v.as_str();
                 if let Some(Ty::Enum(en)) = want {
                     if self.m.enum_members(en).iter().any(|m| m == v) {
-                        return Some(PE::new(Expr::Enum(v.to_string()), Ty::Enum(en.clone())));
+                        return Some(PE::new(
+                            Expr::Enum(en.clone(), v.to_string()),
+                            Ty::Enum(en.clone()),
+                        ));
                     }
                     self.err(Diagnostic::error(
                         "tsp/enum",
@@ -4308,7 +4633,7 @@ impl<'m, 'a> FnCx<'m, 'a> {
                 }
                 Some(PE::new(Expr::Format(fmt, args), Ty::Str))
             }
-            Expression::Identifier(id) => self.ident(id.name.as_str(), span),
+            Expression::Identifier(id) => self.ident(id.name.as_str(), span, want),
             Expression::StaticMemberExpression(s) => self.static_member(s, span),
             Expression::ComputedMemberExpression(c) => {
                 if c.optional {
@@ -4399,7 +4724,6 @@ impl<'m, 'a> FnCx<'m, 'a> {
             Expression::NewExpression(n) => {
                 // `const m: ReadonlyMap<K, V> = new Map()` takes its type from the annotation.
                 let from_want = n.type_arguments.is_none()
-                    && n.arguments.is_empty()
                     && match (&n.callee, want) {
                         (Expression::Identifier(c), Some(Ty::Map(..))) => c.name == "Map",
                         (Expression::Identifier(c), Some(Ty::Set(_))) => c.name == "Set",
@@ -4417,7 +4741,10 @@ impl<'m, 'a> FnCx<'m, 'a> {
                         return None;
                     }
                 };
-                Some(PE::new(Expr::Default(ty.clone()), ty))
+                if n.arguments.is_empty() {
+                    return Some(PE::new(Expr::Default(ty.clone()), ty));
+                }
+                self.new_with_entries(n, ty, span)
             }
             Expression::ObjectExpression(o) => self.object(o, want, span),
             Expression::ArrayExpression(a) => self.array(a, want, span),
@@ -4591,7 +4918,130 @@ impl<'m, 'a> FnCx<'m, 'a> {
         }
     }
 
-    fn ident(&mut self, name: &str, span: TsSpan) -> Option<PE> {
+    /// `new Set<T>(xs)` or `new Map<K, V>([[k, v], ...])`: an empty collection with the
+    /// entries added in order. A set takes an array literal or any array or set; a map
+    /// takes an array literal of `[key, value]` pairs.
+    fn new_with_entries(&mut self, n: &'a NewExpression<'a>, ty: Ty, span: TsSpan) -> Option<PE> {
+        let [arg] = n.arguments.as_slice() else {
+            self.err(Diagnostic::error(
+                "tsp/collection",
+                span,
+                "a new collection takes one argument: its entries",
+            ));
+            return None;
+        };
+        let Some(arg) = arg_expr(arg) else {
+            self.err(Diagnostic::error(
+                "tsp/collection",
+                span,
+                "spread isn't supported here",
+            ));
+            return None;
+        };
+        let t = self.tmp(ty.clone());
+        self.push(StmtKind::Assign(local(&t), Expr::Default(ty.clone())));
+        match (&ty, strip_parens(arg)) {
+            (Ty::Set(el), Expression::ArrayExpression(a)) => {
+                for x in &a.elements {
+                    let Some(x) = x.as_expression() else {
+                        self.err(Diagnostic::error(
+                            "tsp/collection",
+                            x.span(),
+                            "write each entry out",
+                        ));
+                        return None;
+                    };
+                    let pe = self.expr(x, Some(el))?;
+                    self.check_fits(&pe, el, x.span().into());
+                    self.push(StmtKind::Add(local(&t), pe.e));
+                }
+            }
+            (Ty::Set(el), other) => {
+                let src = self.expr(other, None)?;
+                let (Ty::Seq(x) | Ty::Set(x)) = &src.ty else {
+                    self.err(Diagnostic::error(
+                        "tsp/collection",
+                        other.span(),
+                        format!(
+                            "a set's entries come from an array or set, not a {}",
+                            src.ty.ts()
+                        ),
+                    ));
+                    return None;
+                };
+                if !x.fits(el) {
+                    self.err(Diagnostic::error(
+                        "tsp/type-mismatch",
+                        other.span(),
+                        format!("expected entries of type {}, found {}", el.ts(), x.ts()),
+                    ));
+                    return None;
+                }
+                let it = self.local("x", (**x).clone());
+                let body = vec![Stmt {
+                    span: self.cur,
+                    kind: StmtKind::Add(local(&t), local(&it)),
+                }];
+                let src = if src.e.is_simple() {
+                    src.e
+                } else {
+                    let c = self.local("coll", src.ty.clone());
+                    self.push(StmtKind::Assign(local(&c), src.e));
+                    local(&c)
+                };
+                self.push(StmtKind::Foreach(it, src, body));
+            }
+            (Ty::Map(kt, vt), Expression::ArrayExpression(a)) => {
+                for x in &a.elements {
+                    let pair = match x.as_expression().map(strip_parens) {
+                        Some(Expression::ArrayExpression(p)) if p.elements.len() == 2 => p,
+                        _ => {
+                            self.err(Diagnostic::error(
+                                "tsp/collection",
+                                x.span(),
+                                "a map entry is a `[key, value]` pair",
+                            ));
+                            return None;
+                        }
+                    };
+                    let (Some(k), Some(v)) = (
+                        pair.elements[0].as_expression(),
+                        pair.elements[1].as_expression(),
+                    ) else {
+                        self.err(Diagnostic::error(
+                            "tsp/collection",
+                            x.span(),
+                            "a map entry is a `[key, value]` pair",
+                        ));
+                        return None;
+                    };
+                    let kk = self.expr(k, Some(kt))?;
+                    self.check_fits(&kk, kt, k.span().into());
+                    let vv = self.expr(v, Some(vt))?;
+                    self.check_fits(&vv, vt, v.span().into());
+                    self.push(StmtKind::Assign(
+                        Expr::Index(local(&t).boxed(), kk.e.boxed()),
+                        vv.e,
+                    ));
+                }
+            }
+            (Ty::Map(..), other) => {
+                self.err(
+                    Diagnostic::error(
+                        "tsp/collection",
+                        other.span(),
+                        "a new map takes an array literal of `[key, value]` pairs",
+                    )
+                    .help("write `new Map<K, V>([[k1, v1], [k2, v2]])`, or build it with `put`"),
+                );
+                return None;
+            }
+            _ => unreachable!("new_collection_type makes a set or map"),
+        }
+        Some(PE::new(local(&t), ty))
+    }
+
+    fn ident(&mut self, name: &str, span: TsSpan, want: Option<&Ty>) -> Option<PE> {
         if let Some(b) = self.lookup(name) {
             return Some(PE::new(b.e.clone(), b.ty.clone()));
         }
@@ -4602,8 +5052,8 @@ impl<'m, 'a> FnCx<'m, 'a> {
             );
             return None;
         }
-        if let Some((e, ty)) = self.m.consts.get(name) {
-            return Some(PE::new(e.clone(), ty.clone()));
+        if self.m.consts.contains_key(name) {
+            return self.const_value(name, span, want);
         }
         if self.m.machine(name).is_some() {
             self.err(
@@ -4629,6 +5079,46 @@ impl<'m, 'a> FnCx<'m, 'a> {
                 .help("a handler can use ctx, its event, its own locals, module consts and helper functions")),
         }
         None
+    }
+
+    /// Module const `name`, lowered here: its initializer in a scope of its own (it sees
+    /// only other consts and module functions), typed by its annotation if it has one.
+    fn const_value(&mut self, name: &str, span: TsSpan, want: Option<&Ty>) -> Option<PE> {
+        let c = &self.m.consts[name];
+        if self.const_stack.iter().any(|n| n == name) {
+            self.err(Diagnostic::error(
+                "tsp/const",
+                span,
+                format!("const `{name}` refers to itself"),
+            ));
+            return None;
+        }
+        let (init, ann) = (c.init, c.ty);
+        let declared = match ann {
+            Some(a) => match self.m.resolve(&a.type_annotation, name) {
+                Some(t) => Some(t),
+                None => {
+                    self.failed = true;
+                    return None;
+                }
+            },
+            None => None,
+        };
+        self.const_stack.push(name.to_string());
+        let scopes = std::mem::replace(&mut self.scopes, vec![HashMap::new()]);
+        let ctx = self.ctx_name.take();
+        let pe = self.expr(init, declared.as_ref().or(want));
+        self.ctx_name = ctx;
+        self.scopes = scopes;
+        self.const_stack.pop();
+        let pe = pe?;
+        match declared {
+            Some(t) => {
+                self.check_fits(&pe, &t, init.span().into());
+                Some(PE::new(pe.e, t))
+            }
+            None => Some(pe),
+        }
     }
 
     fn static_member(&mut self, s: &'a StaticMemberExpression<'a>, span: TsSpan) -> Option<PE> {
@@ -4780,6 +5270,13 @@ impl<'m, 'a> FnCx<'m, 'a> {
                     }
                 }
                 "new" => self.new_machine(c),
+                "receive" => {
+                    self.err(
+                        Diagnostic::error("tsp/receive", span, "ctx.receive must be a statement, or the whole value of a declaration or assignment")
+                            .help("write `const r = ctx.receive(\"Event\");` and use `r`"),
+                    );
+                    None
+                }
                 _ => {
                     self.err(Diagnostic::error(
                         "tsp/statement-op",

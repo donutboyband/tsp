@@ -53,6 +53,19 @@ fn exit_codes() {
         2
     );
     assert_eq!(tsp(&["frobnicate", pass.to_str().unwrap()]).0, 2);
+    let pct = |depth: &str| {
+        tsp(&[
+            "check",
+            bug.to_str().unwrap(),
+            "--strategy",
+            "pct",
+            "--pct-depth",
+            depth,
+        ])
+        .0
+    };
+    assert_eq!(pct("3"), 1);
+    assert_eq!(pct("0"), 2);
 }
 
 #[test]
@@ -138,7 +151,7 @@ fn directory_mode_and_emit_p() {
             .as_array()
             .unwrap()
             .len(),
-        4
+        std::fs::read_dir(&dir).unwrap().count()
     );
     assert!(emit.join("values.p").exists() && emit.join("control.p").exists());
 }

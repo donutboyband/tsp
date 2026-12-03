@@ -1,0 +1,17 @@
+invalid/receive.ts:12:19: error[tsp/receive]: ctx.receive must be a statement, or the whole value of a declaration or assignment
+12 |         const n = ctx.receive("Reply").n + 1;
+   |                   ^^^^^^^^^^^^^^^^^^^^
+  help: write `const r = ctx.receive("Event");` and use `r`
+invalid/receive.ts:16:15: error[tsp/receive]: `return` in a receive case would only leave the case in TS, but in P it ends the handler
+16 |               return;
+   |               ^^^^^^^
+  help: use if/else inside the case, or set a flag and act on it after the receive
+invalid/receive.ts:20:19: error[tsp/receive]: event `Ping` has no payload to store
+20 |         const p = ctx.receive("Ping");
+   |                   ^^^^^^^^^^^^^^^^^^^
+invalid/receive.ts:23:9: error[tsp/receive]: ctx.receive isn't allowed here: an exit handler runs while the machine changes state, so it can't wait
+23 |         ctx.receive("Ping");
+   |         ^^^^^^^^^^^^^^^^^^^
+invalid/receive.ts:32:39: error[tsp/receive]: ctx.receive isn't allowed here: a spec observes events as they happen, so it can't wait for one
+32 |   states: { W: { on: { Ping: (ctx) => ctx.receive("Reply") } } },
+   |                                       ^^^^^^^^^^^^^^^^^^^^

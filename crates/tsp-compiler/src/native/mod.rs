@@ -10,12 +10,13 @@ pub mod compile;
 pub mod memo;
 pub mod run;
 pub mod slots;
+pub mod split;
 pub mod value;
 
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Instant;
 
-use crate::check::{Bug, CheckOptions, CheckReport, Status, Strategy, TraceStep, PCT_DEPTH};
+use crate::check::{Bug, CheckOptions, CheckReport, Status, Strategy, TraceStep};
 use crate::diag::{Diagnostic, Location};
 use crate::lower::Lowered;
 
@@ -46,6 +47,8 @@ fn mix(mut z: u64) -> u64 {
 #[derive(Debug, Clone, Copy)]
 pub struct Plan {
     strategy: Strategy,
+    /// PCT's priority change points (`pct`), or the base of `auto`'s depths.
+    pct_depth: usize,
     /// Random schedules: fair, with the liveness temperature check.
     fair: run::Limits,
     /// PCT schedules: unfair, so a tenth of the steps and no temperature check (a hot spec
@@ -55,8 +58,10 @@ pub struct Plan {
     length: usize,
 }
 
-/// PCT depths (priority change points per schedule) in `auto`'s cycle, in order.
-pub const PCT_DEPTHS: [usize; 4] = [10, 20, 30, 10];
+/// PCT depths (priority change points per schedule) in `auto`'s cycle, in order, as
+/// multiples of the base depth (`--pct-depth`, default
+/// [`crate::check::PCT_DEPTH`]): 10, 20, 30, 10.
+pub const PCT_DEPTHS: [usize; 4] = [1, 2, 3, 1];
 
 /// Schedules in one round of `auto`'s cycle: a random schedule, then PCT at each of
 /// [`PCT_DEPTHS`].
@@ -98,6 +103,7 @@ impl Plan {
         };
         let mut plan = Plan {
             strategy: opts.strategy,
+            pct_depth: opts.pct_depth.max(1),
             fair,
             unfair,
             length: 0,
@@ -125,12 +131,12 @@ impl Plan {
     pub fn settings(&self, i: usize) -> Settings {
         let (kind, skew) = match self.strategy {
             Strategy::Random => (Kind::Random, None),
-            Strategy::Pct => (Kind::Pct(PCT_DEPTH), None),
+            Strategy::Pct => (Kind::Pct(self.pct_depth), None),
             Strategy::Pos => (Kind::Pos, None),
             Strategy::Auto => {
                 let kind = match i % AUTO_CYCLE {
                     0 => Kind::Random,
-                    k => Kind::Pct(PCT_DEPTHS[k - 1]),
+                    k => Kind::Pct(PCT_DEPTHS[k - 1] * self.pct_depth),
                 };
                 let skew = run::Skew {
                     high: (i / AUTO_CYCLE) % 2 == 1,

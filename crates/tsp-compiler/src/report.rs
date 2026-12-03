@@ -204,6 +204,16 @@ pub fn step_text(s: &TraceStep) -> String {
             s.event.as_deref().unwrap_or("?"),
             s.state.as_deref().unwrap_or("?")
         ),
+        "receive" => format!(
+            "{} receives {}{} in {}",
+            s.machine.as_deref().unwrap_or("?"),
+            s.event.as_deref().unwrap_or("?"),
+            s.payload
+                .as_ref()
+                .map(|p| format!(" {}", payload_text(p)))
+                .unwrap_or_default(),
+            s.state.as_deref().unwrap_or("?")
+        ),
         "enter" => format!(
             "{} enters {}",
             s.machine.as_deref().unwrap_or("?"),

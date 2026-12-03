@@ -86,6 +86,20 @@ pub enum K {
     Assert(E, Option<E>),
     Print(E),
     Eval(E),
+    /// Continue at block `i` of the body.
+    Jump(Ix),
+    /// Stop the handler until an event of `Body::suspends[i]` arrives.
+    Suspend(Ix),
+}
+
+/// How a suspended handler resumes on one event.
+#[derive(Debug)]
+pub struct Resume {
+    pub event: Ix,
+    /// The slot that gets the payload.
+    pub slot: Option<Ix>,
+    pub block: Ix,
+    pub span: TsSpan,
 }
 
 /// A function or handler body.
@@ -101,6 +115,12 @@ pub struct Body {
     pub takes_param: bool,
     /// `stmts` compiled to closures ([`super::compile`]).
     pub run: super::compile::Compiled,
+    /// Continuation blocks of a handler with a `receive` ([`super::split`]), and their
+    /// compiled code.
+    pub blocks: Vec<Vec<S>>,
+    pub block_runs: Vec<super::compile::Compiled>,
+    /// The waits its `Suspend`s name.
+    pub suspends: Vec<Vec<Resume>>,
 }
 
 #[derive(Debug)]
@@ -222,8 +242,6 @@ fn parse_format(fmt: &str) -> Vec<Piece> {
 struct Resolver<'p> {
     prog: &'p ir::Program,
     event_ix: HashMap<&'p str, Ix>,
-    /// Enum member → (enum, member).
-    members: HashMap<&'p str, (Ix, Ix)>,
     fun_ix: HashMap<&'p str, Ix>,
     machine_ix: HashMap<&'p str, Ix>,
 }
@@ -279,13 +297,14 @@ impl<'p> Resolver<'p> {
             Expr::Bool(v) => (E::Const(Value::Bool(*v)), Ty::Bool),
             Expr::Str(s) => (E::Const(Value::Str(s.as_str().into())), Ty::Str),
             Expr::Null => (E::Const(Value::Null), Ty::Null),
-            Expr::Enum(m) => {
-                let (en, i) = *self
-                    .members
-                    .get(m.as_str())
-                    .ok_or_else(|| format!("unknown enum member `{m}`"))?;
-                let name = self.prog.enums[en as usize].0.clone();
-                (E::Const(Value::Enum(en, i)), Ty::Enum(name))
+            Expr::Enum(en, m) => {
+                let e = self.enum_ix(en);
+                let i = self.prog.enums[e as usize]
+                    .1
+                    .iter()
+                    .position(|x| x == m)
+                    .ok_or_else(|| format!("`{en}` has no member `{m}`"))?;
+                (E::Const(Value::Enum(e, i as Ix)), Ty::Enum(en.clone()))
             }
             Expr::Default(t) => (E::Const(default_value(t, &self.prog.enums)), t.clone()),
             Expr::Local(n) => {
@@ -325,7 +344,8 @@ impl<'p> Resolver<'p> {
                 let (x, t) = self.expr(sc, x)?;
                 let (k, _) = self.expr(sc, k)?;
                 match t {
-                    Ty::Seq(el) => (E::Index(b(x), b(k), false), *el),
+                    // A set by position, which only the receive pass writes.
+                    Ty::Seq(el) | Ty::Set(el) => (E::Index(b(x), b(k), false), *el),
                     Ty::Map(_, v) => (E::Index(b(x), b(k), true), *v),
                     t => return Err(format!("indexing a {}", t.ts())),
                 }
@@ -527,6 +547,9 @@ impl<'p> Resolver<'p> {
             StmtKind::Print(e) => K::Print(self.expr(sc, e)?.0),
             StmtKind::Site(_) => unreachable!("filtered by stmts"),
             StmtKind::Expr(e) => K::Eval(self.expr(sc, e)?.0),
+            StmtKind::Jump(i) => K::Jump(*i),
+            StmtKind::Suspend(i) => K::Suspend(*i),
+            StmtKind::Receive(_) => unreachable!("removed by the receive pass"),
         };
         Ok(S { span: s.span, kind })
     }
@@ -539,6 +562,26 @@ impl<'p> Resolver<'p> {
         b: &ir::Body,
         span: TsSpan,
     ) -> R<Body> {
+        // Cut the body at its `receive`s; the pass needs the types of locals and vars.
+        let ty_of = |e: &Expr| -> Option<Ty> {
+            match e {
+                Expr::Local(n) => b
+                    .param
+                    .iter()
+                    .chain(params)
+                    .chain(&b.locals)
+                    .find(|(x, _)| x == n)
+                    .map(|(_, t)| t.clone()),
+                Expr::Var(n) => machine?
+                    .vars
+                    .iter()
+                    .find(|v| v.name == *n)
+                    .map(|v| v.ty.clone()),
+                _ => None,
+            }
+        };
+        let split = super::split::split(b, &ty_of);
+        let b = &split;
         let mut slots = HashMap::new();
         let mut init = Vec::new();
         let takes_param = b.param.is_some();
@@ -564,6 +607,19 @@ impl<'p> Resolver<'p> {
                 sc.helper_ix.insert(f.name.as_str(), i as Ix);
             }
         }
+        let mut suspends = Vec::new();
+        for rs in &b.suspends {
+            let mut out = Vec::new();
+            for r in rs {
+                out.push(Resume {
+                    event: self.event(&r.event)?,
+                    slot: r.param.as_ref().map(|p| sc.slots[p].0),
+                    block: r.block,
+                    span: r.span,
+                });
+            }
+            suspends.push(out);
+        }
         Ok(Body {
             slots: init.len(),
             init,
@@ -571,6 +627,13 @@ impl<'p> Resolver<'p> {
             span,
             takes_param,
             run: Default::default(),
+            blocks: b
+                .blocks
+                .iter()
+                .map(|bl| self.stmts(&sc, bl))
+                .collect::<R<_>>()?,
+            block_runs: Vec::new(),
+            suspends,
         })
     }
 
@@ -657,12 +720,6 @@ impl<'p> Resolver<'p> {
 
 /// Resolves `prog` for running.
 pub fn resolve(prog: &ir::Program) -> Result<Code, String> {
-    let mut members = HashMap::new();
-    for (ei, (_, ms)) in prog.enums.iter().enumerate() {
-        for (mi, m) in ms.iter().enumerate() {
-            members.insert(m.as_str(), (ei as Ix, mi as Ix));
-        }
-    }
     let r = Resolver {
         prog,
         event_ix: prog
@@ -671,7 +728,6 @@ pub fn resolve(prog: &ir::Program) -> Result<Code, String> {
             .enumerate()
             .map(|(i, e)| (e.name.as_str(), i as Ix))
             .collect(),
-        members,
         fun_ix: prog
             .funs
             .iter()

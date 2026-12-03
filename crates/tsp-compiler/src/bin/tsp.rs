@@ -1,8 +1,8 @@
 //! The `tsp` CLI. Reference: docs/CLI.md.
 //!
 //!   tsp check <file.ts|dir> [--test <name>] [--schedules N] [--max-steps N] [--seed N]
-//!                       [--workers N] [--strategy auto|random|pct|pos] [--json]
-//!                       [--emit-p <dir>]
+//!                       [--workers N] [--strategy auto|random|pct|pos] [--pct-depth N]
+//!                       [--json] [--emit-p <dir>]
 //!   tsp lower <file.ts> [-o out.p]
 //!   tsp list-tests <file.ts> [--json]
 //!
@@ -20,12 +20,13 @@ use tsp_compiler::report;
 
 const USAGE: &str = "usage:
   tsp check <file.ts|dir> [--test <name>] [--schedules N] [--max-steps N] [--seed N] [--workers N]
-            [--strategy auto|random|pct|pos] [--json] [--emit-p <dir>]
+            [--strategy auto|random|pct|pos] [--pct-depth N] [--json] [--emit-p <dir>]
   tsp lower <file.ts> [-o out.p]
   tsp list-tests <file.ts> [--json]
 
 --workers N runs N checker threads; 0 (the default) means every core. Results don't
-depend on the worker count.
+depend on the worker count. --pct-depth N sets PCT's priority change points per
+schedule (default 10); `auto` uses N, 2N and 3N.
 
 exit codes: 0 pass, 1 bug found, 2 model or compile error, 3 internal error";
 
@@ -71,6 +72,12 @@ fn parse() -> Result<Args, String> {
                     .next()
                     .ok_or("--strategy needs auto, random, pct or pos")?
                     .parse()?
+            }
+            "--pct-depth" => {
+                a.opts.pct_depth = num(it.next(), "--pct-depth")?;
+                if a.opts.pct_depth == 0 {
+                    return Err("--pct-depth needs a number above 0".into());
+                }
             }
             "--emit-p" => a.emit_p = Some(it.next().ok_or("--emit-p needs a directory")?),
             "-o" => a.out = Some(it.next().ok_or("-o needs a file")?),

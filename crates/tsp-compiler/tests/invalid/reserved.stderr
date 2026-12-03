@@ -1,4 +1,0 @@
-invalid/reserved.ts:3:59: error[tsp/reserved]: `start` is a reserved word in P, so it can't name a state
-3 | export const M = machine(E)({ initial: "start", states: { start: {} } });
-  |                                                           ^^^^^
-  help: rename it

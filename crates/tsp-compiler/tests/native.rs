@@ -278,6 +278,42 @@ fn a_run_that_ends_in_a_waiting_state_is_a_deadlock() {
     assert_eq!(outcome(&run(&idle, None, 1, 1)), "pass");
 }
 
+/// A handler waiting in `ctx.receive` when nothing can run is a deadlock, reported in the
+/// state the handler belongs to, with the event it waits for and a `receive` trace step.
+#[test]
+fn a_run_that_ends_in_a_receive_is_a_deadlock() {
+    let src = source("tests/native/receive.ts");
+    let r = run(&src, None, 1, 1);
+    let Status::Bug(b) = &r.status else {
+        panic!("expected a deadlock, got {r:?}")
+    };
+    assert_eq!(b.kind, "deadlock");
+    assert_eq!(b.machine.as_deref(), Some("Client"));
+    assert_eq!(b.state.as_deref(), Some("Asking"));
+    assert!(
+        b.message.contains("Client(1) is waiting to receive Reply"),
+        "{}",
+        b.message
+    );
+    // The server always answers: the handler resumes and the run passes.
+    let answers = inject(&src, "if (ctx.chooseBool()) {", "if (true) {");
+    assert_eq!(outcome(&run(&answers, None, 1, 1)), "pass");
+    // The payload reaches the code after the receive, and the trace shows it arrive.
+    let wrong = inject(&answers, "{ ok: true }", "{ ok: false }");
+    let r = run(&wrong, None, 1, 1);
+    assert_eq!(outcome(&r), "assertion in Client Asking");
+    let Status::Bug(b) = &r.status else {
+        unreachable!()
+    };
+    assert!(
+        b.trace
+            .iter()
+            .any(|s| s.kind == "receive" && s.event.as_deref() == Some("Reply")),
+        "{:?}",
+        b.trace
+    );
+}
+
 /// A goto cycle never reaches a scheduling point: the work bound stops it.
 #[test]
 fn goto_cycles_stop() {

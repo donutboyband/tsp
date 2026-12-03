@@ -14,6 +14,9 @@ pub struct CheckOptions {
     pub seed: u32,
     pub workers: usize,
     pub strategy: Strategy,
+    /// Priority change points per PCT schedule (`pct`), and the base of `auto`'s PCT
+    /// depths (one, two and three times it).
+    pub pct_depth: usize,
 }
 
 /// How schedules are chosen.
@@ -25,15 +28,15 @@ pub enum Strategy {
     Auto,
     /// Independent random schedules.
     Random,
-    /// PCT: random machine priorities with [`PCT_DEPTH`] priority change points per
-    /// schedule, which reaches deep orderings far more often than random.
+    /// PCT: random machine priorities with `pct_depth` (default [`PCT_DEPTH`]) priority
+    /// change points per schedule, which reaches deep orderings far more often than random.
     Pct,
     /// POS (partial order sampling): random priorities per pending action, redrawn for
     /// the actions that race with the one that ran.
     Pos,
 }
 
-/// Priority change points per PCT schedule.
+/// Priority change points per PCT schedule, unless `--pct-depth` says otherwise.
 pub const PCT_DEPTH: usize = 10;
 
 impl std::str::FromStr for Strategy {
@@ -60,6 +63,7 @@ impl Default for CheckOptions {
             seed: 0,
             workers: 1,
             strategy: Strategy::Auto,
+            pct_depth: PCT_DEPTH,
         }
     }
 }

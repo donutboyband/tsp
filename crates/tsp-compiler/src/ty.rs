@@ -30,11 +30,11 @@ impl Ty {
             Ty::Bool => "bool".into(),
             Ty::Str => "string".into(),
             Ty::Machine | Ty::Null => "machine".into(),
-            Ty::Enum(n) => n.clone(),
+            Ty::Enum(n) => p_ident(n),
             Ty::Tuple(fields) => {
                 let f: Vec<String> = fields
                     .iter()
-                    .map(|(n, t)| format!("{n}: {}", t.p()))
+                    .map(|(n, t)| format!("{}: {}", p_ident(n), t.p()))
                     .collect();
                 format!("({})", f.join(", "))
             }
@@ -95,8 +95,18 @@ impl Ty {
     }
 }
 
-/// P reserved words, so the emitted P stays valid. A model
-/// name that is one is rejected (declarations) or renamed (vars and locals).
+/// A model name as a P identifier: a P reserved word gets a `tsp_` prefix, so a model may
+/// use any name and the emitted P stays valid.
+pub fn p_ident(name: &str) -> String {
+    if P_KEYWORDS.contains(&name) {
+        format!("tsp_{name}")
+    } else {
+        name.to_string()
+    }
+}
+
+/// P reserved words, so the emitted P stays valid. Declaration and field names that are
+/// one are printed with a prefix ([`p_ident`]); vars and locals are renamed.
 pub const P_KEYWORDS: &[&str] = &[
     "Lemma",
     "Proof",

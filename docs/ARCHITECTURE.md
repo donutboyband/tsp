@@ -14,6 +14,7 @@ lower.rs ── subset.rs (rejections), ty.rs (types)
 ir.rs  (Program: events, enums, machines, specs, states, handlers, functions, tests)
   ├──► p.rs        P source + line map (tsp lower, --emit-p; not used to check)
   ▼
+native/split.rs    cut handler bodies at each receive into blocks the engine can stop between
 native/code.rs     resolve names to indexes (machines, states, events, vars, functions)
 native/compile.rs  turn each body into closures, once per check
 native/run.rs      run one schedule (Runtime)
@@ -48,6 +49,16 @@ index. `compile.rs` turns each statement and expression into a boxed closure ove
 `Runtime`, so a schedule runs without matching on IR. `memo.rs` caches calls to pure
 functions within a schedule.
 
+Before resolution, `split.rs` rewrites each body that holds a `receive`. The code before
+a `receive` ends in `Suspend(i)`; each case becomes a block that runs the case and jumps
+to a block holding the rest. An `if`, `while` or `for…of` with a `receive` inside is
+rebuilt from blocks (a loop gets a head block that tests the condition; `break` and
+`continue` become jumps; `for…of` walks a copy of the collection by index). All blocks
+share the body's frame, so locals survive the wait. Bodies without a `receive` are left
+as they are. `p.rs` never sees the split: it prints P's own `receive`, and gives names P
+reserves a `tsp_` prefix (`ty::p_ident`) and union members P can't share an
+`<Union>_<member>` name.
+
 ### Values (`value.rs`, `slots.rs`)
 
 `Value` is `Null | Bool | Int(i64) | Float(f64) | Str | Enum | Machine | Tuple | Seq | Set |
@@ -63,6 +74,10 @@ A **step** runs one machine to its next scheduling point:
 
 - A machine's first step runs its start state's entry. After that, a step dequeues one
   event and handles it to completion, including raises, transitions, entries and exits.
+- A handler that reaches a `receive` stops there: the machine keeps its frame and the
+  blocks to resume (`Mach.recv`). Until it resumes it can only dequeue the events its
+  cases name; everything else stays queued. Taking one fills the case's parameter and
+  runs on from the case's block, in the same state (no exit or entry).
 - `send` and `create` are scheduling points: they go into the machine's outbox and each
   takes one later step to deliver. Specs see a send when the machine reaches it (at the
   end of the step that produced it), as in P.
@@ -74,13 +89,13 @@ entry or dequeueable event) by the schedule's strategy. Nondeterministic choices
 (`chooseBool`, `choose`) draw from the schedule's RNG (SplitMix64), skewed in `auto`.
 
 Bugs: a failed `assert` (`assertion`), an event with no handler (`unhandled-event`), a
-run that ends with a machine in a `waiting` state (`deadlock`, checked first), a spec hot at the end of the schedule or hot for more than half the fair step bound
+run that ends with a machine waiting in a `receive` or in a `waiting` state (`deadlock`, checked first), a spec hot at the end of the schedule or hot for more than half the fair step bound
 (`liveness`), and runtime errors such as a missing map key, an index out of range, or a
 step over the work bound (`error`). Work is counted per step (`MAX_WORK = 1_000_000`
 loop iterations, calls, transitions and sends); call depth is capped at 1,000.
 
 With tracing on, the runtime records a `Step` for every create, state entry, send,
-dequeue, raise, announce, spec observation and halt, each with its TS span.
+dequeue, receive, raise, announce, spec observation and halt, each with its TS span.
 
 ### Many schedules (`mod.rs`)
 
@@ -90,8 +105,8 @@ dequeue, raise, announce, spec observation and halt, each with its TS span.
   its own.
 - Bounds: `MAX_STEPS = 10_000` steps for unfair (PCT, POS) schedules, 10× for fair
   (random) ones. `--max-steps` sets the unfair bound.
-- Strategies: `random`, `pct` (depth `PCT_DEPTH = 10`), `pos`, and `auto`, which cycles
-  random → PCT 10 → 20 → 30 → 10 (`PCT_DEPTHS`) and alternates the skew of random choices
+- Strategies: `random`, `pct` (depth `--pct-depth`, default `PCT_DEPTH = 10`), `pos`, and
+  `auto`, which cycles random → PCT 1×, 2×, 3×, 1× that depth (`PCT_DEPTHS`) and alternates the skew of random choices
   low/high per cycle.
 
 Workers pull schedule indexes from a shared counter and record the lowest buggy index

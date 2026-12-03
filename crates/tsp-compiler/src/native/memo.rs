@@ -89,7 +89,7 @@ fn stmt(s: &S, strict: bool, f: &mut dyn FnMut(&E) -> bool) -> bool {
         K::Assert(e, m) => expr(e, f) && opt(m, f),
         K::Return(e) => opt(e, f),
         K::Break | K::Continue => true,
-        K::Halt | K::Goto(_) => !strict,
+        K::Halt | K::Goto(_) | K::Jump(_) | K::Suspend(_) => !strict,
         K::Print(e) => !strict && expr(e, f),
         K::Send(t, _, e) => !strict && expr(t, f) && opt(e, f),
         K::Raise(_, e) | K::Announce(_, e) => !strict && opt(e, f),

@@ -61,9 +61,22 @@ where
 /// Compiles every body in `code`.
 pub fn compile(code: &mut Code) {
     fn body(b: &mut Body) {
-        let uses = stmts_uses(&b.stmts, b.slots);
+        let mut uses = stmts_uses(&b.stmts, b.slots);
+        for bl in &b.blocks {
+            for s in bl {
+                stmt_uses(s, &mut uses);
+            }
+        }
         fuse_keys(&mut b.stmts, &uses);
+        for bl in &mut b.blocks {
+            fuse_keys(bl, &uses);
+        }
         b.run = Compiled(Some(block(&b.stmts)));
+        b.block_runs = b
+            .blocks
+            .iter()
+            .map(|bl| Compiled(Some(block(bl))))
+            .collect();
     }
     for f in &mut code.funs {
         body(&mut f.body);
@@ -179,7 +192,7 @@ fn stmt_uses(s: &S, n: &mut [u32]) {
             opt(e, n);
         }
         K::Return(e) | K::Raise(_, e) | K::Announce(_, e) => opt(e, n),
-        K::Break | K::Continue | K::Halt | K::Goto(_) => {}
+        K::Break | K::Continue | K::Halt | K::Goto(_) | K::Jump(_) | K::Suspend(_) => {}
     }
 }
 
@@ -414,6 +427,7 @@ fn with2<T>(
 fn lookup<'v>(c: &'v Value, k: &Value) -> Option<&'v Value> {
     match (c, k) {
         (Value::Seq(s), Value::Int(i)) => s.get(usize::try_from(*i).ok()?),
+        (Value::Set(s), Value::Int(i)) => s.iter().nth(usize::try_from(*i).ok()?),
         (Value::Map(m), k) => m.get(k),
         _ => None,
     }
@@ -1089,6 +1103,14 @@ fn stmt(s: &S) -> St {
             })
         }
         K::Halt => st(|_, _, _| Ok(Flow::Leave(Trans::Halt))),
+        K::Jump(b) => {
+            let b = *b;
+            st(move |_, _, _| Ok(Flow::Jump(b)))
+        }
+        K::Suspend(i) => {
+            let i = *i;
+            st(move |_, _, _| Ok(Flow::Suspend(i)))
+        }
         K::Goto(s) => {
             let s = *s;
             st(move |_, _, _| Ok(Flow::Leave(Trans::Goto(s))))

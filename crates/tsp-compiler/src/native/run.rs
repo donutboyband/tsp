@@ -67,7 +67,14 @@ enum Action {
     Create(u32),
 }
 
-struct Mach {
+/// A handler stopped in a `receive`: its body, its frame, and which wait it is in.
+struct Recv<'c> {
+    body: &'c Body,
+    frame: Vec<Value>,
+    wait: Ix,
+}
+
+struct Mach<'c> {
     decl: Ix,
     state: Ix,
     vars: Vec<Value>,
@@ -84,6 +91,9 @@ struct Mach {
     /// Not started yet: the payload of its start state's entry.
     start: Option<Value>,
     halted: bool,
+    /// A handler waiting in a `receive`: until one of its events arrives, the machine
+    /// takes nothing else.
+    recv: Option<Recv<'c>>,
 }
 
 struct Mon {
@@ -248,6 +258,10 @@ pub(super) enum Flow {
     Continue,
     Return(Value),
     Leave(Trans),
+    /// Continue at a block of the handler (after a `receive`).
+    Jump(Ix),
+    /// Stop the handler in a `receive`, waiting for one of `Body::suspends[i]`.
+    Suspend(Ix),
 }
 
 /// A step along an assignment's path.
@@ -259,7 +273,7 @@ pub(super) enum PathStep {
 
 pub struct Runtime<'c> {
     pub(super) code: &'c Code,
-    machines: Vec<Mach>,
+    machines: Vec<Mach<'c>>,
     monitors: Vec<Mon>,
     rng: Rng,
     /// Records the schedule's steps, when replaying it for a report.
@@ -630,6 +644,19 @@ impl<'c> Runtime<'c> {
         flow
     }
 
+    /// Runs block `i` of `body` in `frame`.
+    fn run_block(&mut self, a: Actor, body: &Body, i: Ix, frame: &mut Vec<Value>) -> R<Flow> {
+        let run = body.block_runs[i as usize]
+            .0
+            .as_ref()
+            .expect("bodies are compiled with the code");
+        self.tick(Some(body.span))?;
+        self.depth += 1;
+        let flow = run(self, a, frame);
+        self.depth -= 1;
+        flow
+    }
+
     /// `choose(v)`: a number below `v`, or an element of the collection `v`.
     pub(super) fn choose_from(&mut self, a: Actor, v: Value, sp: Option<TsSpan>) -> R<Value> {
         let n = match &v {
@@ -855,6 +882,7 @@ impl<'c> Runtime<'c> {
             ready: Default::default(),
             start: Some(payload),
             halted: false,
+            recv: None,
         });
         let id = self.machines.len() as u32;
         self.can_run.push(false);
@@ -898,6 +926,11 @@ impl<'c> Runtime<'c> {
     }
 
     fn can_take(&self, m: usize, ev: Ix) -> bool {
+        if let Some(r) = &self.machines[m].recv {
+            return r.body.suspends[r.wait as usize]
+                .iter()
+                .any(|x| x.event == ev);
+        }
         !matches!(
             self.handler_at(Actor::Machine(m), ev),
             Some(Handler::Ignore | Handler::Defer)
@@ -926,6 +959,12 @@ impl<'c> Runtime<'c> {
     /// stay.
     fn dequeue(&mut self, m: usize) -> Option<Ev> {
         self.machines[m].ready.set(None);
+        if self.machines[m].recv.is_some() {
+            // In a `receive` every other event waits, ignored ones included.
+            let i = (0..self.machines[m].queue.len())
+                .find(|&i| self.can_take(m, self.machines[m].queue[i].id))?;
+            return self.machines[m].queue.remove(i);
+        }
         let mut i = 0;
         while i < self.machines[m].queue.len() {
             let id = self.machines[m].queue[i].id;
@@ -940,16 +979,46 @@ impl<'c> Runtime<'c> {
         None
     }
 
-    fn run_handler(&mut self, a: Actor, body: &Body, payload: Value) -> R<Flow> {
+    fn run_handler(&mut self, a: Actor, body: &'c Body, payload: Value) -> R<Flow> {
         let mut frame = self.frame(body);
         if body.takes_param {
             frame[0] = payload;
         }
-        let flow = self.run_body(a, body, &mut frame)?;
-        self.release(frame);
-        match flow {
-            Flow::Leave(t) => Ok(Flow::Leave(t)),
-            _ => Ok(Flow::Next),
+        self.run_from(a, body, frame, None)
+    }
+
+    /// Runs a handler from its start (`block` None) or a block, following jumps, until it
+    /// ends or stops in a `receive`.
+    fn run_from(
+        &mut self,
+        a: Actor,
+        body: &'c Body,
+        mut frame: Vec<Value>,
+        mut block: Option<Ix>,
+    ) -> R<Flow> {
+        loop {
+            let flow = match block {
+                None => self.run_body(a, body, &mut frame)?,
+                Some(b) => self.run_block(a, body, b, &mut frame)?,
+            };
+            match flow {
+                Flow::Jump(b) => block = Some(b),
+                Flow::Suspend(wait) => {
+                    if let Actor::Machine(m) = a {
+                        self.machines[m].recv = Some(Recv { body, frame, wait });
+                        self.machines[m].ready.set(None);
+                    }
+                    return Ok(Flow::Next);
+                }
+                Flow::Leave(t) => {
+                    self.release(frame);
+                    return Ok(Flow::Leave(t));
+                }
+                _ => {
+                    self.release(frame);
+                    return Ok(Flow::Next);
+                }
+            }
         }
     }
 
@@ -1192,6 +1261,28 @@ impl<'c> Runtime<'c> {
         let Some(ev) = self.dequeue(m) else {
             return Ok(());
         };
+        if let Some(r) = self.machines[m].recv.take() {
+            let res = r.body.suspends[r.wait as usize]
+                .iter()
+                .find(|x| x.event == ev.id)
+                .expect("dequeued for this receive");
+            self.record(|rt| Step {
+                kind: "receive",
+                machine: rt.actor_name(a),
+                state: rt.state_name(a),
+                event: Some(rt.event_name(ev.id)),
+                target: None,
+                payload: rt.payload_json(&ev),
+                text: String::new(),
+                span: Some(res.span),
+            });
+            let mut frame = r.frame;
+            if let Some(slot) = res.slot {
+                frame[slot as usize] = ev.payload;
+            }
+            let flow = self.run_from(a, r.body, frame, Some(res.block))?;
+            return self.transitions(a, flow);
+        }
         let span = match self.handler_at(a, ev.id) {
             Some(Handler::Do(b)) => Some(b.span),
             _ => None,
@@ -1221,7 +1312,8 @@ impl<'c> Runtime<'c> {
             x.born
                 && !x.halted
                 && x.start.is_none()
-                && self.code.machines[x.decl as usize].states[x.state as usize].waiting
+                && (x.recv.is_some()
+                    || self.code.machines[x.decl as usize].states[x.state as usize].waiting)
         })
     }
 
@@ -1230,10 +1322,20 @@ impl<'c> Runtime<'c> {
     fn deadlock(&mut self, m: usize) -> Stop {
         let a = Actor::Machine(m);
         let (d, s) = self.state_of(a).expect("a machine has a state");
-        let span = Some(self.code.machines[d as usize].states[s as usize].span);
         let name = self.actor_name(a).unwrap_or_default();
+        let (span, what) = match &self.machines[m].recv {
+            Some(r) => {
+                let rs = &r.body.suspends[r.wait as usize];
+                let evs: Vec<String> = rs.iter().map(|x| self.event_name(x.event)).collect();
+                (rs.first().map(|x| x.span), evs.join(" or "))
+            }
+            None => (
+                Some(self.code.machines[d as usize].states[s as usize].span),
+                "an event".to_string(),
+            ),
+        };
         let msg = format!(
-            "Deadlock detected. {name} is waiting to receive an event, but no other machine can run."
+            "Deadlock detected. {name} is waiting to receive {what}, but no other machine can run."
         );
         self.fail("deadlock", msg, a, span)
     }

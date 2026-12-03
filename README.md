@@ -54,11 +54,12 @@ cargo build --release
 - `--workers N` runs N checker threads; the default, `--workers 0`, uses every core. The
   result (bug, schedule index and trace) is the same with any number of workers.
 - `--strategy auto` (the default) takes turns between a random schedule and PCT at depths
-  10, 20, 30 and 10, and skews each schedule's `$` and `choose` toward low or high values,
+  10, 20, 30 and 10 (scaled by `--pct-depth`), and skews each schedule's `$` and `choose` toward low or high values,
   so a schedule can be full of injected faults or free of them. It reproduces every
   tutorial result, Raft's bug included. `--strategy random` samples independent random
   schedules, and misses some tutorial bugs that auto finds. `--strategy pct` runs PCT
-  (random machine priorities, 10 priority change points per schedule). `--strategy pos`
+  (random machine priorities, 10 priority change points per schedule; `--pct-depth N`
+  changes it). `--strategy pos`
   runs POS (partial order sampling: random priorities per pending action, redrawn for the
   actions that race with the one that ran).
 - `--max-steps N` bounds a schedule: N steps for PCT and POS schedules, 10N for random ones
@@ -141,8 +142,9 @@ them:
 
 What the ports had to change, and why:
 
-- **`receive`** (a blocking wait inside a handler) becomes a state that handles the awaited
-  events and defers the rest, which is what `receive` does.
+- **`receive`** (a blocking wait inside a handler) became a state that handles the awaited
+  events and defers the rest. TSP now has `ctx.receive`, so a new port can keep P's
+  `receive` as it is.
 - **Functions that send** (`DoGlobalCommit`, `PerformOperationOnCoffeeMaker`,
   `UnReliableSend`, Raft's server functions) are ctx helpers. P's generic
   `fun f(e: event, payload: any)` becomes one helper per event, or a loop at its only call.
