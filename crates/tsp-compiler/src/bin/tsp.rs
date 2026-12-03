@@ -69,7 +69,7 @@ fn parse() -> Result<Args, String> {
             "--strategy" => {
                 a.opts.strategy = it
                     .next()
-                    .ok_or("--strategy needs auto, random or pct")?
+                    .ok_or("--strategy needs auto, random, pct or pos")?
                     .parse()?
             }
             "--engine" => {

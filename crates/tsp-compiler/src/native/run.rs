@@ -1,9 +1,11 @@
 //! Runs one schedule of a test: machines with event queues, spec monitors, and a random
 //! scheduler.
 //!
-//! A step runs one machine until its next scheduling point, as in P: a `send` notifies
-//! the specs at once and delivers the event at the sender's next step; a machine handles
-//! one dequeued event per step (with any events it raises and the states it enters).
+//! A step runs one machine until its next scheduling point, as in P. A machine handles
+//! one dequeued event per step (with any events it raises and the states it enters); each
+//! `send` or `create` it makes is a scheduling point, so they wait in its outbox and take
+//! one later step each, where the specs see a send. An `announce` is not a scheduling
+//! point: the specs see it in the same step as whatever came before it.
 
 use std::collections::VecDeque;
 use std::rc::Rc;
@@ -277,10 +279,19 @@ pub struct Runtime<'c> {
     pub(super) memo: super::memo::Memo,
     /// Bodies running, one inside another (a handler, then the functions it calls).
     depth: u32,
+    /// Work done in the current step, and the actor taking it.
+    work: u32,
+    stepping: Actor,
 }
 
 /// Bodies running one inside another before the engine stops the recursion.
 const MAX_DEPTH: u32 = 1_000;
+
+/// Work one step may do before the engine stops it as endless: a step that never reaches
+/// a scheduling point would hang the checker, and one that grows a collection as it goes
+/// would use up memory. A unit is a loop iteration, a call, a transition or a send,
+/// announce or create; Snap Pea's bound is 20,000,000 of its finer-grained instructions.
+pub const MAX_WORK: u32 = 1_000_000;
 
 impl<'c> Runtime<'c> {
     pub fn new(code: &'c Code, seed: u64, trace: bool) -> Runtime<'c> {
@@ -301,6 +312,8 @@ impl<'c> Runtime<'c> {
             skew: None,
             memo: Default::default(),
             depth: 0,
+            work: 0,
+            stepping: Actor::Pure,
         }
     }
 
@@ -558,6 +571,37 @@ impl<'c> Runtime<'c> {
 
     // ---- what compiled code calls ----------------------------------------------------
 
+    /// Counts a unit of work against the current step's [`MAX_WORK`].
+    #[inline(always)]
+    pub(super) fn tick(&mut self, sp: Option<TsSpan>) -> R<()> {
+        self.work += 1;
+        if self.work > MAX_WORK {
+            return Err(self.overworked(sp));
+        }
+        Ok(())
+    }
+
+    #[cold]
+    fn overworked(&mut self, sp: Option<TsSpan>) -> Stop {
+        let a = self.stepping;
+        let name = self.actor_name(a).unwrap_or_default();
+        let state = self.state_name(a).unwrap_or_default();
+        self.error(
+            a,
+            sp,
+            format!(
+                "{name} in state {state} exceeded the work bound of {MAX_WORK} without \
+                 reaching a scheduling point (possible infinite loop)"
+            ),
+        )
+    }
+
+    /// Starts counting a new step's work, done by `a`.
+    fn begin(&mut self, a: Actor) {
+        self.work = 0;
+        self.stepping = a;
+    }
+
     /// Runs `body`'s compiled statements in `frame`.
     pub(super) fn run_body(&mut self, a: Actor, body: &Body, frame: &mut Vec<Value>) -> R<Flow> {
         let run = body
@@ -565,6 +609,7 @@ impl<'c> Runtime<'c> {
             .0
             .as_ref()
             .expect("bodies are compiled with the code");
+        self.tick(Some(body.span))?;
         // Unbounded recursion would overflow the worker's stack and abort the process.
         if self.depth >= MAX_DEPTH {
             return Err(self.error(
@@ -706,6 +751,7 @@ impl<'c> Runtime<'c> {
             let name = self.event_name(ev);
             return Err(self.error(a, sp, format!("sends {name} to null")));
         };
+        self.tick(sp)?;
         if let Actor::Machine(m) = a {
             let state = self.machines[m].state;
             self.machines[m].outbox.push_back(Action::Send {
@@ -738,7 +784,8 @@ impl<'c> Runtime<'c> {
         Flow::Leave(Trans::Raise(ev))
     }
 
-    /// `announce ev, payload`: seen by the specs at the machine's next step.
+    /// `announce ev, payload`: seen by the specs now if nothing waits in the outbox, else
+    /// right after the action before it.
     pub(super) fn announce(
         &mut self,
         a: Actor,
@@ -746,16 +793,22 @@ impl<'c> Runtime<'c> {
         payload: Value,
         sp: Option<TsSpan>,
     ) -> R<()> {
+        self.tick(sp)?;
         let ev = Ev { id: ev, payload };
         match a {
             Actor::Machine(m) => {
                 let state = self.machines[m].state;
-                self.machines[m].outbox.push_back(Action::Announce {
+                let action = Action::Announce {
                     ev,
                     state,
                     span: sp,
-                });
-                Ok(())
+                };
+                if self.machines[m].outbox.is_empty() {
+                    self.deliver(m, action)
+                } else {
+                    self.machines[m].outbox.push_back(action);
+                    Ok(())
+                }
             }
             _ => self.notify(&ev),
         }
@@ -963,6 +1016,9 @@ impl<'c> Runtime<'c> {
     /// Follows gotos and raised events until a handler ends without one.
     fn transitions(&mut self, a: Actor, mut flow: Flow) -> R<()> {
         loop {
+            if matches!(flow, Flow::Leave(_)) {
+                self.tick(None)?;
+            }
             flow = match flow {
                 Flow::Leave(Trans::Goto(t)) => {
                     let (d, s) = self.state_of(a).expect("an actor with a state");
@@ -1078,7 +1134,16 @@ impl<'c> Runtime<'c> {
     fn step(&mut self, m: usize) -> R<()> {
         let a = Actor::Machine(m);
         if let Some(action) = self.machines[m].outbox.pop_front() {
-            return self.deliver(m, action);
+            self.deliver(m, action)?;
+            // Announces aren't scheduling points: they go with the action before them.
+            while matches!(
+                self.machines[m].outbox.front(),
+                Some(Action::Announce { .. })
+            ) {
+                let action = self.machines[m].outbox.pop_front().expect("just seen");
+                self.deliver(m, action)?;
+            }
+            return Ok(());
         }
         if let Some(payload) = self.machines[m].start.take() {
             let s = self.machines[m].state;
@@ -1145,6 +1210,7 @@ impl<'c> Runtime<'c> {
                 text: format!("{} was created.", m.name),
                 span: Some(m.span),
             });
+            self.begin(Actor::Monitor(i));
             self.enter(Actor::Monitor(i), m.start, Value::Null)?;
         }
         self.create(test.main, Value::Null, Actor::Pure);
@@ -1184,6 +1250,7 @@ impl<'c> Runtime<'c> {
             }
             self.enabled = enabled;
             self.dirty.push(m);
+            self.begin(Actor::Machine(m));
             self.step(m)?;
             self.steps += 1;
             for i in 0..self.monitors.len() {

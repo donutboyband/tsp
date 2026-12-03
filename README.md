@@ -55,9 +55,12 @@ cargo build --release
   strategies are `random`, `pct`, `pos` and `auto`. `auto` takes turns between a random
   schedule, PCT at depths 10 and 20, and POS, and skews each schedule's `$` and `choose` toward low or
   high values, as Snap Pea's portfolio does. It reproduces every tutorial result
-  (`TSP_TEST_ENGINE=native cargo test --test tutorials`), Raft's bug included. A `while`
-  loop that runs 100,000 times in one handler, or calls nested 1,000 deep, stop the
-  schedule with an error instead of hanging. Snap Pea stays the default and the reference.
+  (`TSP_TEST_ENGINE=native cargo test --test tutorials`), Raft's bug included. A step
+  that does more than 1,000,000 units of work (loop iterations, calls, transitions,
+  sends) without reaching a scheduling point, or calls nested 1,000 deep, stops the
+  schedule with an error instead of hanging, as Snap Pea's work bound does. `--max-steps N`
+  means what it does for Snap Pea: N steps for PCT and POS schedules, 10N for random ones
+  (default N = 10,000). Snap Pea stays the default and the reference.
 - Human output shows the first 40 and last 60 steps of a long trace (a liveness bug can run
   to the step bound); `--json` always has the full trace.
 
@@ -161,8 +164,9 @@ What the ports had to change, and why:
     `value.rs` holds copy-on-write values with P's ordering and printing, `compile.rs`
     turns each body into closures once per check, `memo.rs` caches calls to pure
     functions within a schedule, `run.rs` runs one
-    schedule (a machine runs a handler at once; its sends, announces and creates are seen
-    one per step, in order), and `mod.rs` runs schedules across workers and replays the
+    schedule (a machine runs a handler at once; its sends and creates are seen one per
+    step, in order, and an announce goes with whatever came before it, since it isn't a
+    scheduling point), and `mod.rs` runs schedules across workers and replays the
     first bug for its trace.
   - `subset.rs`: the rejection messages (what, why, and what to write instead).
   - `check.rs`: snappea `sema::compile` + parallel `Checker::explore`/`finish`, with results

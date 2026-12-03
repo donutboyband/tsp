@@ -7,9 +7,11 @@ bugs in about the same number of schedules. Neither engine finds the unreliable-
 with random schedules in 20 × 20,000 tries; Snap Pea's default `auto` strategy does.
 
 So a native interpreter is a modest speedup, not a large one. What the engine buys is control over
-search. **With PCT and POS, its `auto` finds every Raft bug on every seed in fewer
-schedules than Snap Pea's portfolio**, and in 2–18× less time (see
-[Search strategies](#search-strategies)).
+search. The search comparisons below were measured before two fixes, and need to be run
+again before they say anything (see [Search strategies](#search-strategies)): native
+announces were delayed to a later step, which let POS reach bug orderings Snap Pea can't,
+and schedule seeds overlapped, so schedule *i + 1* replayed schedule *i* one draw later.
+(The default step bounds were already Snap Pea's; only an explicit `--max-steps` differed.)
 
 ## Setup
 
@@ -150,6 +152,13 @@ schedule at roughly 25 ns each. Cutting it would take a single value stack inste
 pooled frames, or running some calls without a frame.
 
 ## Search strategies
+
+> **Stale.** Everything in this section was measured before the fixes listed at the
+> top. Since then announces go with the action before them (as in Snap Pea) and seeds
+> are mixed. Native POS no longer finds the
+> five-server Raft bug in 150,000 schedules (seeds 1–2), and Snap Pea's POS doesn't
+> in 20,000 either; native PCT and `auto` still find it (seeds 1–3, in 3–1,011
+> schedules). The tables need to be measured again.
 
 PCT (probabilistic concurrency testing) gives machines random priorities, always runs the
 highest enabled one, and at *depth* random steps drops the running machine to the lowest
@@ -304,9 +313,15 @@ and a `Skew` per schedule), so trying another mix is a small change measured wit
 
 Some mutants make a handler loop or recurse forever. The engine had no limit inside a
 handler, so such a schedule never ended, and a loop that grew a collection used memory
-without bound: screening the first corpus on every core ran a machine out of memory. A
-`while` loop that runs 100,000 times in one handler now stops the schedule with an error
-naming the loop, and so do calls nested 1,000 deep, naming the function. Checks and their
+without bound: screening the first corpus on every core ran a machine out of memory. Each
+step now has a work budget, like Snap Pea's work bound: 1,000,000 units, a unit being a
+loop iteration (`while` or `for`), a call, a goto or raise, or a send, announce or
+create. A step that uses it up without reaching a scheduling point stops the schedule
+with Snap Pea's error ("exceeded the work bound … (possible infinite loop)"), which also
+catches goto and raise cycles that the old per-loop limit missed. Calls nested 1,000
+deep stop it too, naming the function. A loop that copies a growing collection each time
+around (`xs = [...xs, i]`) is quadratic, so it can take a long time to reach the bound.
+Checks and their
 workers run on 64 MB stacks, so the depth limit trips before the stack overflows, even
 in a debug build.
 

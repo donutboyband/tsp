@@ -19,10 +19,6 @@ use crate::ir::BinOp;
 
 type Sp = Option<TsSpan>;
 
-/// Iterations of one `while` loop, in one run of it, before the engine stops it as
-/// endless. A loop that never ends would hang the checker, and one that grows a
-/// collection each time around would use up memory.
-const MAX_ITERATIONS: u32 = 100_000;
 type Frame = Vec<Value>;
 
 /// Compiled code producing an `O`.
@@ -613,6 +609,7 @@ fn slow(e: &E, sp: Sp) -> Ex {
                     Some(x) => x.get(rt, a, f)?,
                     None => Value::Null,
                 };
+                rt.tick(sp)?;
                 Ok(rt.create(decl, payload, a))
             })
         }
@@ -994,19 +991,8 @@ fn stmt(s: &S) -> St {
         K::While(c, b) => {
             let (c, b) = (cond(c, sp), block(b));
             st(move |rt, a, f| {
-                let mut n: u32 = 0;
                 while c(rt, a, f)? {
-                    n += 1;
-                    if n > MAX_ITERATIONS {
-                        return Err(rt.error(
-                            a,
-                            sp,
-                            format!(
-                                "a while loop ran {MAX_ITERATIONS} times in one handler; \
-                                 it likely never ends"
-                            ),
-                        ));
-                    }
+                    rt.tick(sp)?;
                     match b(rt, a, f)? {
                         Flow::Break => break,
                         Flow::Next | Flow::Continue => {}
@@ -1035,10 +1021,10 @@ fn stmt(s: &S) -> St {
             };
             let b = block(b);
             st(move |rt, a, f| match c.get(rt, a, f)? {
-                Value::Map(m) => each(m.keys(), i, &b, rt, a, f),
+                Value::Map(m) => each(m.keys(), i, &b, sp, rt, a, f),
                 _ if keys => Ok(Flow::Next),
-                Value::Seq(s) => each(s.iter(), i, &b, rt, a, f),
-                Value::Set(s) => each(s.iter(), i, &b, rt, a, f),
+                Value::Seq(s) => each(s.iter(), i, &b, sp, rt, a, f),
+                Value::Set(s) => each(s.iter(), i, &b, sp, rt, a, f),
                 _ => Ok(Flow::Next),
             })
         }
@@ -1119,11 +1105,13 @@ fn each<'x>(
     items: impl Iterator<Item = &'x Value>,
     i: usize,
     b: &St,
+    sp: Sp,
     rt: &mut Runtime<'_>,
     a: Actor,
     f: &mut Frame,
 ) -> R<Flow> {
     for x in items {
+        rt.tick(sp)?;
         f[i] = x.clone();
         match b(rt, a, f)? {
             Flow::Break => break,

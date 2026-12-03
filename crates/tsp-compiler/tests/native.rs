@@ -185,18 +185,26 @@ fn pct_finds_the_raft_bug() {
     assert!(matches!(e.status, Status::Bug(_)), "{e:?}");
 }
 
+/// POS finds a bug, and the same schedule with any number of workers. (It no longer finds
+/// the five-server Raft bug in 20,000 schedules, and neither does Snap Pea's POS: it used
+/// to only because announces were delayed to a later step.)
 #[test]
-fn pos_finds_the_raft_bug() {
-    let src = tutorial("raft.ts");
-    let tc = Some("oneClientFiveServersUnreliable");
-    let a = run_with(&src, tc, Engine::Native, 1, 1, Strategy::Pos, 20_000);
+fn pos_finds_a_bug_with_any_workers() {
+    let src = tutorial("twoPhaseCommit.ts");
+    let tc = Some("tcMultipleClientsNoFailure");
+    let a = run_with(&src, tc, Engine::Native, 1, 1, Strategy::Pos, 5_000);
     let Status::Bug(b) = &a.status else {
-        panic!("expected the Raft bug, got {a:?}")
+        panic!("expected the two-phase commit bug, got {a:?}")
     };
-    assert_eq!(b.machine.as_deref(), Some("SafetyLeaderCompleteness"));
-    let c = run_with(&src, tc, Engine::Native, 1, 4, Strategy::Pos, 20_000);
+    assert!(
+        b.message
+            .contains("Record read is not same as what was written"),
+        "{}",
+        b.message
+    );
+    let c = run_with(&src, tc, Engine::Native, 1, 4, Strategy::Pos, 5_000);
     let Status::Bug(d) = &c.status else {
-        panic!("expected the Raft bug with 4 workers, got {c:?}")
+        panic!("expected the two-phase commit bug with 4 workers, got {c:?}")
     };
     assert_eq!((a.schedules, &b.message), (c.schedules, &d.message));
 }
@@ -233,7 +241,7 @@ export const tcLoop = test({{ main: M, machines: [M] }});
         panic!("expected the loop to stop, got {r:?}")
     };
     assert!(
-        b.message.contains("while loop ran 100000 times"),
+        b.message.contains("exceeded the work bound of 1000000"),
         "{}",
         b.message
     );
@@ -244,6 +252,42 @@ export const tcLoop = test({{ main: M, machines: [M] }});
     };
     assert!(
         b.message.contains("calls nested 1000 deep"),
+        "{}",
+        b.message
+    );
+}
+
+/// An announce isn't a scheduling point: the specs see it before anything the machine
+/// sends after it can come back.
+#[test]
+fn announces_go_with_the_action_before_them() {
+    let src = source("tests/native/announce.ts");
+    let theirs = run(&src, None, Engine::Snappea, 1, 1);
+    let ours = run(&src, None, Engine::Native, 1, 1);
+    assert_eq!(outcome(&ours), outcome(&theirs));
+    assert_eq!(outcome(&ours), "pass");
+}
+
+/// A goto cycle never reaches a scheduling point: the work bound stops it.
+#[test]
+fn goto_cycles_stop() {
+    let src = r#"import { events, machine, test } from "tsp";
+export const E = events<{ Go: void }>();
+export const M = machine(E)({
+  initial: "A",
+  states: {
+    A: { entry: (ctx) => ctx.goto("B") },
+    B: { entry: (ctx) => ctx.goto("A") },
+  },
+});
+export const tcPing = test({ main: M, machines: [M] });
+"#;
+    let r = run(src, None, Engine::Native, 1, 1);
+    let Status::Bug(b) = &r.status else {
+        panic!("expected the cycle to stop, got {r:?}")
+    };
+    assert!(
+        b.message.contains("exceeded the work bound"),
         "{}",
         b.message
     );

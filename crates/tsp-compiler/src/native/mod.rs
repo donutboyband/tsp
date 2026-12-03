@@ -21,12 +21,25 @@ use crate::check::{Bug, CheckOptions, CheckReport, Status, Strategy, TraceStep, 
 use crate::diag::{Diagnostic, Location};
 use crate::lower::Lowered;
 
-/// Steps per schedule when `--max-steps` isn't given (Snap Pea's fair bound).
-pub const MAX_STEPS: usize = 100_000;
+/// Steps per unfair (PCT or POS) schedule when `--max-steps` isn't given, as in Snap Pea.
+/// Fair (random) schedules get ten times as many, as Snap Pea's `StepBounds` does.
+pub const MAX_STEPS: usize = 10_000;
 
 /// The seed of schedule `i`: each schedule replays on its own from `(seed, i)`.
-fn schedule_seed(seed: u32, i: usize) -> u64 {
-    ((seed as u64) << 32) ^ (i as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15)
+///
+/// Both parts go through a mixer, so nearby seeds and indices give unrelated streams. (The
+/// scheduler's SplitMix adds a fixed step to its state on every draw; a seed that only
+/// added multiples of that step would make schedule `i + 1` replay schedule `i` one draw
+/// later.)
+pub fn schedule_seed(seed: u32, i: usize) -> u64 {
+    mix(mix(seed as u64 ^ 0x5EED_0F75_C4ED_0000) ^ i as u64)
+}
+
+/// SplitMix64's finalizer: a bijection that spreads every input bit over the output.
+fn mix(mut z: u64) -> u64 {
+    z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+    z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+    z ^ (z >> 31)
 }
 
 /// How each schedule of a check is run. Everything here follows from the options, the
@@ -74,13 +87,15 @@ pub struct Settings {
 
 impl Plan {
     pub fn new(code: &code::Code, test: &code::Test, opts: &CheckOptions) -> Plan {
-        let max_steps = opts.max_steps.unwrap_or(MAX_STEPS);
+        // `--max-steps` is the unfair bound, as in Snap Pea; fair schedules get ten times it.
+        let unfair_steps = opts.max_steps.unwrap_or(MAX_STEPS).max(1);
+        let fair_steps = unfair_steps.saturating_mul(10);
         let fair = run::Limits {
-            max_steps,
-            temperature: (max_steps / 2).max(1),
+            max_steps: fair_steps,
+            temperature: (fair_steps / 2).max(1),
         };
         let unfair = run::Limits {
-            max_steps: (max_steps / 10).max(1),
+            max_steps: unfair_steps,
             temperature: usize::MAX,
         };
         let mut plan = Plan {

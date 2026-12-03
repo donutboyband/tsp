@@ -153,6 +153,7 @@ fn native_with(
     let t = Instant::now();
     let opts = CheckOptions {
         strategy,
+        seed,
         ..Default::default()
     };
     let plan = Plan::new(c, tc, &opts);
