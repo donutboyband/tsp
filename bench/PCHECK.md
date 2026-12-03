@@ -2,7 +2,7 @@
 
 P's own checker (`p check`, P 3.1.0 from NuGet, .NET 8) on upstream's tutorial sources
 (p-org/P commit `260da928`, the version `examples/tutorials/` ports), against
-`tsp check` on the ports. Measured on an Apple M-series laptop with 10 cores, one run
+`tsp check` on the ports. Measured on an Apple M1 Pro (10 cores, 32 GB), one run
 at a time.
 
 **Result:** TSP checks a schedule **126–460× faster** on like-for-like tests, and with its
