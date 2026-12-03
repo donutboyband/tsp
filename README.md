@@ -156,37 +156,6 @@ What the ports had to change, and why:
 - **Optional objects** (`tWithDrawReq` before the first request) are a one-element array,
   because v1 only supports `MachineId | null`.
 
-## Layout
-
-- `packages/tsp/src/index.ts`: the authoring API (`events`, `machine`, `spec`, `test`, `Ctx`,
-  collection helpers). `tsc` infers state names, var types and event payloads, so a typo in
-  any of them is a type error.
-- `crates/tsp-compiler/src/`
-  - `lower.rs`: collect declarations → lower handlers to IR → emit P plus a line map. It
-    is a whitelist: anything it can't lower is rejected with a located error.
-  - `ir.rs`: the typed program a model lowers to (machines, states, handlers, statements,
-    expressions, each statement with its TS span), independent of P. `p.rs` prints it as
-    P. The IR is also exposed as `Lowered::program`, for other backends.
-  - `native/`: the TSP engine. `code.rs` resolves the IR to indexed code,
-    `value.rs` holds copy-on-write values with P's ordering and printing, `compile.rs`
-    turns each body into closures once per check, `memo.rs` caches calls to pure
-    functions within a schedule, `run.rs` runs one
-    schedule (a machine runs a handler at once; its sends and creates are seen one per
-    step, in order, and an announce goes with whatever came before it, since it isn't a
-    scheduling point), and `mod.rs` runs schedules across workers and replays the
-    first bug for its trace.
-  - `subset.rs`: the rejection messages (what, why, and what to write instead).
-  - `check.rs`: check options, strategies and the report types, shared by the CLI and the
-    engine.
-  - `report.rs`: human and JSON output. `diag.rs`: TS locations and rendering.
-  - `bin/tsp.rs`: the CLI. `ty.rs`: the type mapping and P's reserved words.
-- `crates/tsp-compiler/examples/`: `corpus.rs` lowers every file named on stdin and
-  reports panics. `native_bench.rs` measures checking cost, bug finding and search
-  strategies; `search_bench.rs` measures search over a corpus of injected bugs
-  ([`bench/NATIVE.md`](bench/NATIVE.md)).
-- `bench/`: the engine's benchmark notes (`NATIVE.md`) and the search corpus
-  (`search-corpus.json`, read by `search_bench`).
-
 ## Tests
 
 `cargo test` runs:
