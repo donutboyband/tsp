@@ -8,7 +8,9 @@ at a time.
 **Result:** TSP checks a schedule **126–460× faster** on like-for-like tests, and with its
 default `auto` strategy finds every tutorial bug in well under a second. `p check` with
 its default random strategy found the 2PC bugs, but not the failure detector's liveness
-bug in 10,000 schedules or any of the three Raft bugs in 5 minutes each.
+bug in 10,000 schedules or any of the three Raft bugs in 5 minutes each. With PCT, `p
+check` finds all three Raft bugs, in a similar number of schedules to TSP's PCT, but
+takes 18–257 s where TSP takes 0.01–0.8 s.
 
 ## Cost per schedule
 
@@ -54,12 +56,36 @@ Medians over the seeds that found the bug.
 | Raft oneClientFiveServersUnreliable | 0/3 in 300 s (about 3,700) | 3/3, 695 schedules, 0.34 s | 0/3 in 10,000 |
 | Raft twoClientsThreeServersUnreliable | 0/3 in 300 s (about 3,500) | 3/3, 223 schedules, 0.11 s | 0/3 in 10,000 |
 
+### With PCT
+
+The Raft bugs again, both sides running PCT with 10 priority change points (`p check
+--sch-pct 10`, `tsp check --strategy pct --workers 1`), seeds 1–3, at most 10,000
+schedules, `-t 300` for `p check`. Every run found the bug.
+
+| Test | Seed | `p check` PCT | TSP PCT |
+|---|---|---|---|
+| Raft oneClientThreeServersUnreliable | 1 | 2,023 schedules, 110.7 s | 35 schedules, 0.013 s |
+| | 2 | 4,897, 257.2 s | 3,057, 0.79 s |
+| | 3 | 373, 20.2 s | 338, 0.072 s |
+| Raft oneClientFiveServersUnreliable | 1 | 518, 38.7 s | 209, 0.081 s |
+| | 2 | 222, 18.3 s | 821, 0.35 s |
+| | 3 | 443, 31.1 s | 906, 0.35 s |
+| Raft twoClientsThreeServersUnreliable | 1 | 1,284, 120.5 s | 744, 0.27 s |
+| | 2 | 1,213, 109.4 s | 868, 0.31 s |
+| | 3 | 899, 87.4 s | 1,185, 0.50 s |
+
+Medians: three servers, 2,023 schedules / 111 s against 338 / 0.072 s; five servers,
+443 / 31 s against 821 / 0.35 s; two clients, 1,213 / 109 s against 868 / 0.31 s. The
+two searches need a similar number of schedules (each side ahead on some rows), so the
+gap in time to the bug is the per-schedule gap: roughly 90–1,500× by median time. The
+earlier misses were `p check`'s default random search, not something P can't find.
+
 Caveats:
 
-- This is `p check`'s default strategy. P also has PCT (`--sch-pct N`), POS and feedback
-  strategies, which may find the Raft and failure-detector bugs; they weren't run. The
-  fair comparison of search is TSP random against `p check` random, and the speed
-  comparison is the table above.
+- PCT wasn't run on the failure detector with `p check`, and P's POS and feedback
+  strategies weren't run at all. The fair comparison of search is like strategy against
+  like strategy (random against random, PCT against PCT); the speed comparison is the
+  cost table.
 - On 2PC tcMultipleClientsWithFailure, P 3.1 reports a deadlock: a participant has been
   shut down, a client's read request is forwarded to it and dropped, and the client waits
   in P's blocking `receive` with nothing else able to run. TSP reports the same deadlock
@@ -79,11 +105,12 @@ directory. Then, per test and seed:
 # in Tutorial/6_Raft
 p check -tc oneClientOneServerReliable -s 2000 --seed 1          # cost: the "Elapsed" line
 p check -tc oneClientThreeServersUnreliable -s 10000 -t 300 --seed 1   # bug finding
+p check -tc oneClientThreeServersUnreliable -s 10000 -t 300 --seed 1 --sch-pct 10  # PCT
 # in this repo
 tsp check examples/tutorials/raft.ts --test oneClientOneServerReliable \
   --strategy random --workers 1 --schedules 20000 --seed 1 --json   # durationMs, schedules
 tsp check examples/tutorials/raft.ts --test oneClientThreeServersUnreliable \
-  --workers 1 --schedules 10000 --seed 1 --json
+  --workers 1 --schedules 10000 --seed 1 --json                    # add --strategy pct for PCT
 ```
 
 Run them one at a time: `p check` uses about 1.8 cores and 100 MB.
