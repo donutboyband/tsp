@@ -17,8 +17,9 @@ Pipeline: `model.ts` → oxc parse → subset check and lowering (`lower.rs`) �
 the IR as P source (`p.rs`), but checking doesn't use P or any external checker.
 
 It exists because P's own checker was far too slow for modeling large architectures:
-TSP checks a schedule 125–460× faster than `p check` on P's tutorials (see
-[bench/NATIVE.md](bench/NATIVE.md)).
+TSP checks a schedule 126–460× faster than `p check` on P's tutorials, and finds the
+Raft bugs in under a second that `p check`'s default search misses in 5 minutes (see
+[bench/PCHECK.md](bench/PCHECK.md)).
 
 ## Ground rules
 
@@ -64,7 +65,7 @@ compiler and checker are pure Rust.
 | `crates/tsp-compiler/examples/` | `native_bench.rs`, `search_bench.rs` (benchmarks), `corpus.rs` (lowering robustness). |
 | `packages/tsp/src/index.ts` | The authoring API (`events`, `machine`, `spec`, `test`, `ctx`, collection helpers). Types only matter; the functions are stubs. |
 | `examples/` | `payments/payments.ts` (retries and idempotency), `kyc/kyc.ts` (an identity check with a flaky vendor) and `tutorials/` (ports of five P tutorials, MIT). |
-| `bench/` | `NATIVE.md` (engine design notes and measurements) and `search-corpus.json` (read by `search_bench`). |
+| `bench/` | `PCHECK.md` (against P's own checker), `NATIVE.md` (engine design notes and measurements) and `search-corpus.json` (read by `search_bench`). |
 | `docs/` | [CLI.md](docs/CLI.md), [MODELING.md](docs/MODELING.md), [ARCHITECTURE.md](docs/ARCHITECTURE.md). |
 
 ## Tests
