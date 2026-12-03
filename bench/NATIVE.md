@@ -33,31 +33,32 @@ Random strategy, one worker, seeds 1–5, 2000 schedules per seed; medians over 
 
 | Test | Engine | ms | µs / schedule | steps / schedule | ns / step |
 |---|---|---|---|---|---|
-| tcSingleClientNoFailure | Snap Pea | 73 | 36.6 | 153 | 240 |
-|  | native | 29 | 14.5 | 132 | 110 |
-| tcMultipleClients | Snap Pea | 87 | 43.5 | 131 | 332 |
-|  | native | 43 | 21.5 | 116 | 185 |
-| tcCrazyUserUsingCoffeeMachine | Snap Pea | 16 | 7.8 | 35 | 223 |
-|  | native | 6 | 3.0 | 30 | 101 |
-| oneClientOneServerReliable | Snap Pea | 114 | 57.2 | 140 | 408 |
+| tcSingleClientNoFailure | Snap Pea | 74 | 36.8 | 153 | 241 |
+|  | native | 29 | 14.6 | 132 | 111 |
+| tcMultipleClients | Snap Pea | 87 | 43.6 | 131 | 334 |
+|  | native | 42 | 21.2 | 116 | 183 |
+| tcCrazyUserUsingCoffeeMachine | Snap Pea | 15 | 7.7 | 35 | 221 |
+|  | native | 6 | 3.0 | 30 | 100 |
+| oneClientOneServerReliable | Snap Pea | 113 | 56.3 | 140 | 403 |
 |  | native | 62 | 31.1 | 151 | 207 |
-| threeClientsOneServerReliable | Snap Pea | 320 | 160.1 | 410 | 390 |
-|  | native | 192 | 96.1 | 473 | 203 |
-| oneClientThreeServersReliable | Snap Pea | 636 | 318.1 | 630 | 503 |
-|  | native | 346 | 172.8 | 613 | 283 |
-| twoClientsThreeServersReliable | Snap Pea | 1404 | 702.2 | 1454 | 483 |
-|  | native | 755 | 377.7 | 1375 | 275 |
-| oneClientFiveServersReliable | Snap Pea | 2130 | 1065.0 | 1679 | 635 |
-|  | native | 1104 | 552.2 | 1553 | 356 |
+| threeClientsOneServerReliable | Snap Pea | 321 | 160.7 | 410 | 392 |
+|  | native | 191 | 95.7 | 473 | 202 |
+| oneClientThreeServersReliable | Snap Pea | 631 | 315.6 | 630 | 506 |
+|  | native | 339 | 169.4 | 613 | 278 |
+| twoClientsThreeServersReliable | Snap Pea | 1403 | 701.6 | 1454 | 482 |
+|  | native | 751 | 375.3 | 1375 | 273 |
+| oneClientFiveServersReliable | Snap Pea | 2132 | 1065.9 | 1679 | 636 |
+|  | native | 1108 | 553.9 | 1553 | 356 |
 
 native / Snap Pea per schedule: median 0.53× (range 0.39–0.60×)
 
 Before the optimizations below, the same run gave 0.98× (range 0.54–1.27×), with
-`oneClientFiveServersReliable` at 1,381 µs per schedule; it is now 552.
+`oneClientFiveServersReliable` at 1,381 µs per schedule; it is now 554.
 
 ### Optimizations
 
-Measured on `oneClientFiveServersReliable` (µs per schedule, 3 seeds × 1,000):
+Measured on `oneClientFiveServersReliable` (µs per schedule; 3 seeds × 1,000 for the
+first five rows, the 5 × 2,000 run above for the later ones):
 
 | Change | µs / schedule |
 |---|---|
@@ -69,8 +70,15 @@ Measured on `oneClientFiveServersReliable` (µs per schedule, 3 seeds × 1,000):
 | Read simple operands (literals, locals, vars, fields, `this`) inline instead of through a closure; compile conditions straight to `bool`; run integer arithmetic and comparisons on `i64` first; update `x = x ± k` in place; iterate a map's keys without copying them. Plus a release profile with fat LTO and one codegen unit | 656 |
 | Cache calls to pure module functions within a schedule, keyed by argument identity (`memo.rs`) | 603 |
 | Loop over a map's keys directly where the lowering copied them into a temporary used only by that loop (`coll = keys(m); foreach (x in coll)`) | 552 |
+| Look up a cached call before building its frame, which a hit doesn't need | −4% (see below) |
 
-The last row was measured with the 5 × 2,000 run above; LTO alone was worth 4–9%. Fat
+The frame row is smaller than the drift between separate benchmark runs (a few percent),
+so it was measured as a paired A/B instead: both builds alternated on the same seeds, six
+rounds each. Five-server Raft took 0.959× the time (0.958–0.963 across seeds 1–4) and
+three-server 0.982×. The table above was run afterwards and shows 554 µs, against 552 µs
+in the previous run.
+
+LTO alone was worth 4–9%. Fat
 LTO makes a release rebuild take about 28 s instead of 5 s. `tsp check --engine native`
 now uses every core by default: the five-server unreliable Raft bug (seed 1) takes 0.14 s
 on one worker and 0.03 s on ten.
@@ -128,6 +136,11 @@ keys per notification. Where the temporary is used only by its loop, the native 
 now iterates the map itself. That cut the spec from about 48% of the run to about 34%.
 What remains is its inherent work: ten pairs per notification, each with two map
 lookups and a cache lookup.
+
+Comparisons such as `logsA[i] !== logsB[i]` already read both elements in place
+(`with2` in `compile.rs`), so they copy nothing. Most of what remains as copying is frame
+setup: each handler or function call fills a pooled frame with its locals' defaults and
+drops them on release, about 12% of the run in total.
 
 ## Search strategies
 

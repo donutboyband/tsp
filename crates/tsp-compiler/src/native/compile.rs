@@ -649,16 +649,16 @@ fn call_memo(
     body: &Body,
     args: &[Opnd],
 ) -> R<Value> {
-    let mut frame = rt.frame(body);
-    for (i, x) in args.iter().enumerate() {
-        frame[i] = x.get(rt, a, f)?;
+    // Look the arguments up before building a frame, which a hit doesn't need.
+    let mut key: Vec<Value> = Vec::with_capacity(args.len());
+    for x in args {
+        key.push(x.get(rt, a, f)?);
     }
-    if let Some(v) = rt.memo.get(fun, &frame[..args.len()]) {
-        rt.release(frame);
+    if let Some(v) = rt.memo.get(fun, &key) {
         return Ok(v);
     }
-    // The body may change its parameters, so key on copies taken before it runs.
-    let key: Vec<Value> = frame[..args.len()].to_vec();
+    let mut frame = rt.frame(body);
+    frame[..key.len()].clone_from_slice(&key);
     let v = match rt.run_body(Actor::Pure, body, &mut frame)? {
         Flow::Return(v) => v,
         _ => Value::Null,
