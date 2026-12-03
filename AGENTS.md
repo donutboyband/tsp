@@ -22,9 +22,9 @@ TSP checks a schedule 125–460× faster than `p check` on P's tutorials (see
 
 ## Ground rules
 
-- **Private side project.** Keep it on personal accounts and hardware. Don't publish
-  anything (no npm, no crates.io, no public repos, no posting results). The GitHub repo
-  is private.
+- **Personal side project, public repo.** Keep it on personal accounts and hardware. The
+  GitHub repo is public, so everything committed is public: no secrets, local paths or
+  personal details. Don't publish packages (npm, crates.io) without the owner's say-so.
 - **Generic examples only.** Example and test models stay generic: payments, identity
   checks, generic vendors, P's tutorials. Never include employer-proprietary flows,
   systems or names.
