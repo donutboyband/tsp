@@ -60,6 +60,8 @@ where
 /// Compiles every body in `code`.
 pub fn compile(code: &mut Code) {
     fn body(b: &mut Body) {
+        let uses = stmts_uses(&b.stmts, b.slots);
+        fuse_keys(&mut b.stmts, &uses);
         b.run = Compiled(Some(block(&b.stmts)));
     }
     for f in &mut code.funs {
@@ -80,6 +82,140 @@ pub fn compile(code: &mut Code) {
                 if let Handler::Do(b) = h {
                     body(b);
                 }
+            }
+        }
+    }
+}
+
+// ---- fusing `keys` temporaries ----------------------------------------------------------
+
+/// The lowering copies a map's keys into a temporary before looping over them
+/// (`coll = keys(m); foreach (x in coll)`). Where that temporary is used nowhere else,
+/// loop over `keys(m)` directly, which iterates the map without building the seq. The
+/// loop holds its own reference to the map, so changes in the body don't affect it,
+/// just as with the copy.
+fn fuse_keys(ss: &mut Vec<S>, uses: &[u32]) {
+    let mut i = 0;
+    while i < ss.len() {
+        match &mut ss[i].kind {
+            K::If(arms, other) => {
+                for (_, b) in arms.iter_mut() {
+                    fuse_keys(b, uses);
+                }
+                fuse_keys(other, uses);
+            }
+            K::While(_, b) | K::Foreach(_, _, b) => fuse_keys(b, uses),
+            _ => {}
+        }
+        let fusable = i + 1 < ss.len()
+            && matches!(
+                (&ss[i].kind, &ss[i + 1].kind),
+                (K::Assign(Place::Local(c), E::Keys(_)), K::Foreach(_, E::Local(d), _))
+                    if c == d && uses[*c as usize] == 2
+            );
+        if fusable {
+            let K::Assign(_, keys) = ss.remove(i).kind else {
+                unreachable!()
+            };
+            if let K::Foreach(_, c, b) = &mut ss[i].kind {
+                *c = keys;
+                fuse_keys(b, uses);
+            }
+        }
+        i += 1;
+    }
+}
+
+/// How many times each local slot is named (read or written) in `ss`.
+fn stmts_uses(ss: &[S], slots: usize) -> Vec<u32> {
+    let mut n = vec![0; slots];
+    for s in ss {
+        stmt_uses(s, &mut n);
+    }
+    n
+}
+
+fn stmt_uses(s: &S, n: &mut [u32]) {
+    let ss = |b: &[S], n: &mut [u32]| b.iter().for_each(|s| stmt_uses(s, n));
+    let opt = |e: &Option<E>, n: &mut [u32]| {
+        if let Some(e) = e {
+            expr_uses(e, n)
+        }
+    };
+    match &s.kind {
+        K::Assign(p, e) | K::Add(p, e) | K::Remove(p, e) => {
+            place_uses(p, n);
+            expr_uses(e, n);
+        }
+        K::Insert(p, a, b) => {
+            place_uses(p, n);
+            expr_uses(a, n);
+            expr_uses(b, n);
+        }
+        K::If(arms, other) => {
+            for (c, b) in arms {
+                expr_uses(c, n);
+                ss(b, n);
+            }
+            ss(other, n);
+        }
+        K::While(c, b) => {
+            expr_uses(c, n);
+            ss(b, n);
+        }
+        K::Foreach(x, c, b) => {
+            n[*x as usize] += 1;
+            expr_uses(c, n);
+            ss(b, n);
+        }
+        K::BreakUnless(e) | K::Eval(e) | K::Print(e) => expr_uses(e, n),
+        K::Assert(e, m) => {
+            expr_uses(e, n);
+            opt(m, n);
+        }
+        K::Send(t, _, e) => {
+            expr_uses(t, n);
+            opt(e, n);
+        }
+        K::Return(e) | K::Raise(_, e) | K::Announce(_, e) => opt(e, n),
+        K::Break | K::Continue | K::Halt | K::Goto(_) => {}
+    }
+}
+
+fn place_uses(p: &Place, n: &mut [u32]) {
+    match p {
+        Place::Local(i) => n[*i as usize] += 1,
+        Place::Var(_) => {}
+        Place::Field(p, _) => place_uses(p, n),
+        Place::Index(p, e, _) => {
+            place_uses(p, n);
+            expr_uses(e, n);
+        }
+    }
+}
+
+fn expr_uses(e: &E, n: &mut [u32]) {
+    match e {
+        E::Local(i) => n[*i as usize] += 1,
+        E::Const(_) | E::Var(_) | E::This | E::Nondet => {}
+        E::Choose(a)
+        | E::Field(a, _)
+        | E::Not(a)
+        | E::Neg(a)
+        | E::Size(a)
+        | E::Keys(a)
+        | E::Values(a)
+        | E::EnumName(_, a) => expr_uses(a, n),
+        E::Index(a, b, _) | E::Bin(_, a, b) | E::In(a, b) => {
+            expr_uses(a, n);
+            expr_uses(b, n);
+        }
+        E::Tuple(es) | E::Format(_, es) | E::CallHelper(_, es) | E::CallFun(_, es) => {
+            es.iter().for_each(|e| expr_uses(e, n))
+        }
+        E::New(_, a) => {
+            if let Some(a) = a {
+                expr_uses(a, n)
             }
         }
     }

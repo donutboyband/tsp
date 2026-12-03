@@ -1,7 +1,7 @@
 # Native engine against Snap Pea
 
 **Result:** with random schedules, the native engine (`tsp check --engine native`) costs
-**0.55× Snap Pea per schedule** (median over 8 tests; range 0.38–0.60×), after the
+**0.53× Snap Pea per schedule** (median over 8 tests; range 0.39–0.60×), after the
 optimizations below. It is faster on every test, by the most on the small tutorials. It finds the same
 bugs in about the same number of schedules. Neither engine finds the unreliable-Raft bug
 with random schedules in 20 × 20,000 tries; Snap Pea's default `auto` strategy does.
@@ -33,27 +33,27 @@ Random strategy, one worker, seeds 1–5, 2000 schedules per seed; medians over 
 
 | Test | Engine | ms | µs / schedule | steps / schedule | ns / step |
 |---|---|---|---|---|---|
-| tcSingleClientNoFailure | Snap Pea | 74 | 37.1 | 153 | 243 |
-|  | native | 29 | 14.6 | 132 | 111 |
-| tcMultipleClients | Snap Pea | 87 | 43.4 | 131 | 333 |
-|  | native | 43 | 21.6 | 116 | 186 |
-| tcCrazyUserUsingCoffeeMachine | Snap Pea | 16 | 7.9 | 35 | 227 |
-|  | native | 6 | 3.0 | 30 | 103 |
-| oneClientOneServerReliable | Snap Pea | 118 | 59.0 | 140 | 421 |
-|  | native | 65 | 32.4 | 151 | 214 |
-| threeClientsOneServerReliable | Snap Pea | 323 | 161.7 | 410 | 394 |
-|  | native | 195 | 97.7 | 473 | 207 |
-| oneClientThreeServersReliable | Snap Pea | 639 | 319.4 | 630 | 506 |
-|  | native | 364 | 182.1 | 613 | 298 |
-| twoClientsThreeServersReliable | Snap Pea | 1417 | 708.3 | 1454 | 486 |
-|  | native | 801 | 400.6 | 1375 | 291 |
-| oneClientFiveServersReliable | Snap Pea | 2157 | 1078.3 | 1679 | 640 |
-|  | native | 1207 | 603.4 | 1553 | 389 |
+| tcSingleClientNoFailure | Snap Pea | 73 | 36.6 | 153 | 240 |
+|  | native | 29 | 14.5 | 132 | 110 |
+| tcMultipleClients | Snap Pea | 87 | 43.5 | 131 | 332 |
+|  | native | 43 | 21.5 | 116 | 185 |
+| tcCrazyUserUsingCoffeeMachine | Snap Pea | 16 | 7.8 | 35 | 223 |
+|  | native | 6 | 3.0 | 30 | 101 |
+| oneClientOneServerReliable | Snap Pea | 114 | 57.2 | 140 | 408 |
+|  | native | 62 | 31.1 | 151 | 207 |
+| threeClientsOneServerReliable | Snap Pea | 320 | 160.1 | 410 | 390 |
+|  | native | 192 | 96.1 | 473 | 203 |
+| oneClientThreeServersReliable | Snap Pea | 636 | 318.1 | 630 | 503 |
+|  | native | 346 | 172.8 | 613 | 283 |
+| twoClientsThreeServersReliable | Snap Pea | 1404 | 702.2 | 1454 | 483 |
+|  | native | 755 | 377.7 | 1375 | 275 |
+| oneClientFiveServersReliable | Snap Pea | 2130 | 1065.0 | 1679 | 635 |
+|  | native | 1104 | 552.2 | 1553 | 356 |
 
-native / Snap Pea per schedule: median 0.55× (range 0.38–0.60×)
+native / Snap Pea per schedule: median 0.53× (range 0.39–0.60×)
 
 Before the optimizations below, the same run gave 0.98× (range 0.54–1.27×), with
-`oneClientFiveServersReliable` at 1,381 µs per schedule; it is now 603.
+`oneClientFiveServersReliable` at 1,381 µs per schedule; it is now 552.
 
 ### Optimizations
 
@@ -68,6 +68,7 @@ Measured on `oneClientFiveServersReliable` (µs per schedule, 3 seeds × 1,000):
 | Compile each body to closures once per check (`compile.rs`) instead of walking the tree, with closures specialized for stored-value reads, comparisons against constants, and plain assignments | 815 |
 | Read simple operands (literals, locals, vars, fields, `this`) inline instead of through a closure; compile conditions straight to `bool`; run integer arithmetic and comparisons on `i64` first; update `x = x ± k` in place; iterate a map's keys without copying them. Plus a release profile with fat LTO and one codegen unit | 656 |
 | Cache calls to pure module functions within a schedule, keyed by argument identity (`memo.rs`) | 603 |
+| Loop over a map's keys directly where the lowering copied them into a temporary used only by that loop (`coll = keys(m); foreach (x in coll)`) | 552 |
 
 The last row was measured with the 5 × 2,000 run above; LTO alone was worth 4–9%. Fat
 LTO makes a release rebuild take about 28 s instead of 5 s. `tsp check --engine native`
@@ -120,6 +121,13 @@ returns the same scalar for the same arguments, and an unchanged log is the same
 allocation. It cut that spec's time by about 29% and the whole test by about 8%, less
 than hoped: most of the spec's cost is its own nested loop over the map's keys and the
 lookups, not the comparison. Snap Pea does the same work for this spec.
+
+Part of that loop's cost was the lowering's key copies: each `for (const k of
+m.keys())` becomes `coll = keys(m); foreach (k in coll)`, so the spec built six seqs of
+keys per notification. Where the temporary is used only by its loop, the native engine
+now iterates the map itself. That cut the spec from about 48% of the run to about 34%.
+What remains is its inherent work: ten pairs per notification, each with two map
+lookups and a cache lookup.
 
 ## Search strategies
 

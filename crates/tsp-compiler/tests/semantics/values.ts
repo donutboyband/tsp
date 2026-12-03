@@ -96,6 +96,14 @@ export const Values = machine(E)({
           keysum += k;
         }
         ctx.assert(keysum === 5, "iterate map keys");
+        // The loop sees the keys as they were when it started, even if the body adds some.
+        let visits = 0;
+        for (const k of ctx.vars.m.keys()) {
+          ctx.update({ m: put(ctx.vars.m, k + 10, false) });
+          visits += 1;
+        }
+        ctx.assert(visits === 1 && ctx.vars.m.size === 2, "map keys are a snapshot");
+        ctx.update({ m: remove(ctx.vars.m, 15) });
 
         // Short-circuit: the right side (which reads a missing key) must not run.
         ctx.assert(!(ctx.vars.m.has(99) && ctx.vars.m.get(99)!), "&& short-circuits");
