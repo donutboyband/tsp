@@ -159,5 +159,20 @@ steps before show how the schedule got there. `--json` gives the same trace as d
 To reproduce a run exactly, keep the same `--seed`, `--schedules` and `--strategy`; the
 worker count doesn't matter.
 
-If a model is slow to check, see the README's performance tip (don't alias a var you
-update in place) and lower `--max-steps` if schedules are much longer than they need to be.
+If a model is slow to check, check the aliasing gotcha below, and lower `--max-steps` if
+schedules are much longer than they need to be.
+
+## Gotchas
+
+- **Don't alias a var you update.** After `const seen = ctx.vars.m`,
+  `ctx.update({ m: put(ctx.vars.m, k, v) })` copies the whole map, because values are
+  copy-on-write and `seen` still holds the old one. Read `ctx.vars.m` directly in code
+  that updates `m`. For a nested update, write `put(m, k, put(getOr(m, k, d), k2, v))`
+  inline; building the inner map in a `const` first copies it.
+- **`ctx.new(M, {...})` must pass the same fields everywhere it creates `M`**, since a P
+  machine has one constructor payload type.
+- **P's reserved words can't name** a machine, state, event, test, function or object
+  field (`state` is the usual one); the error says so. Vars and locals that collide are
+  renamed silently.
+- **`m.get(k)` needs `!`** (a missing key fails the run) **or `getOr(m, k, fallback)`**,
+  since plain `get` may be `undefined`.

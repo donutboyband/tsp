@@ -32,8 +32,7 @@ handler and helper to IR. It is a **whitelist**: anything it doesn't know how to
 reported as a located diagnostic (`subset.rs` holds the specific ones), and a file with
 any error produces no `Lowered`.
 
-Notable translations (the README's "Lowering decisions" has the full list):
-var initializers run in a hidden start state (`lower::INIT_STATE`); `ctx.update` with
+Notable translations: var initializers run in a hidden start state (`lower::INIT_STATE`); `ctx.update` with
 `put`/`add`/`remove`/`append` on the same var becomes an in-place update; string unions
 become enums; each machine that calls a ctx helper gets its own copy of it.
 

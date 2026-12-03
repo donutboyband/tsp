@@ -213,59 +213,12 @@ Robustness: `find ~/code -name '*.ts' | cargo run --release --example corpus` lo
 arbitrary TS. Over about 29,000 real-world files it reports no panics and no diagnostic
 without a location. `scripts/check.sh` runs it on the repo's own TS files.
 
-## Lowering decisions (worth reviewing)
-
-- **`ctx.goto` and `ctx.raise` end the handler**, like `return`, because that is what P
-  does. Both return `never` in the TS API, and TSP rejects code after them in the same block
-  (`tsp/unreachable`). `tsc` alone doesn't flag it, because it only uses `never` for control
-  flow on explicitly typed callees, and `ctx` is contextually typed.
-- **Value semantics**: model data is immutable. `ctx.vars` is readonly; changes go through
-  `ctx.update({...})`, a spread, or `put`/`add`/`remove`/`append` (which return new values).
-  `ctx.update({ m: put(ctx.vars.m, k, v) })` lowers to the in-place `m[k] = v;`, and so
-  does `x = append(x, v)` (or `put`, `add`, `remove`) on a local. A nested update,
-  `put(m, k, put(getOr(m, k, d), k2, v))`, lowers to
-  `if (!(k in m)) { m[k] = d; } m[k][k2] = v;` when `k` and `d` have no calls and the
-  inner arguments don't read `m`; write it inline, since building the inner value in a
-  `const` first copies it. A multi-field `update`
-  evaluates every value before assigning, so swaps work: a field that another value in
-  the update reads (directly, or by passing the ctx to a helper) goes through a temp, and
-  the rest are assigned in turn. Updates are visible immediately to later reads in the
-  same handler.
-- **Performance tip: don't alias a var you update.** After `const seen = ctx.vars.m`,
-  `ctx.update({ m: put(ctx.vars.m, k, v) })` copies the whole map, because P values are
-  copy-on-write and `seen` still holds it. Read `ctx.vars.m` directly in code that updates
-  `m`.
-- **Var initializers and `ctx.new` fields** run in a hidden start state `TspInit`, which
-  `goto`s the declared initial state. That way re-entering the initial state doesn't reset
-  vars. Traces hide it. Every `ctx.new(M, {...})` must pass the same fields, because P gives a
-  machine one constructor payload type.
-- **Enums**: a string union becomes a P enum named after its `type` alias, or
-  `Machine_var` when it is inline. P prints enum values as integers, so templates and
-  `console.log` call a generated `TspName_<Enum>` function, and trace payloads are decoded
-  using each event's payload type. P enum members are global, so overlapping unions, and
-  members that share a name with an event, are errors that say how to fix them.
-- **Numbers**: `number` → P `int`. Division truncates toward zero, as `Math.trunc(a / b)`
-  would. `Float` → `float`. Fractional literals in `int` positions are rejected.
-- **`m.get(k)`** is rejected because it may be `undefined`. Write `m.get(k)!` (P fails the run
-  if the key is missing) or `getOr(m, k, fallback)`.
-- **Names**: P's reserved words are listed in `ty.rs`, so the emitted P stays valid. A machine, state,
-  event, test, function or object field with a reserved name (`state` is a common one) is
-  an error. Vars and locals that collide with P names are renamed silently.
-- **Exact send sites**: when one state sends the same event from several places, or a send
-  is inside a ctx helper, TSP puts a hidden `print "@tsp-site N";` before it. The trace uses
-  it to name the call that ran, and hides it. Other sends get no markers.
-- **`ctx.halt()`** is P's `raise halt`: the machine stops, and later events to it are
-  dropped. Like `goto`, it ends the handler.
-- **`Math.trunc(a / b)`** on ints is `a / b`, since int division already truncates.
-- `MachineId | null` is the only optional type in v1. Ambient declarations (`declare`,
-  bodiless functions) are rejected: a model file holds the whole model.
-
 ## Known gaps and next steps
 
 1. Optional objects (`T | null` for non-machine `T`), P's `any` and `event` values, and
    locals declared without a value.
 2. A warning for a var aliased by a local while it is updated in place would catch the
-   copies described in the performance tip, including an inner map built in a `const`
+   copies described in docs/MODELING.md's gotchas, including an inner map built in a `const`
    before a nested update.
 3. Show `console.log` output in traces: it lowers to P's `print`, but the engine evaluates
    it and drops the result.
