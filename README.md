@@ -31,17 +31,6 @@ scripts/setup.sh                 # checks Rust ≥ 1.87, builds the CLI, install
 | [AGENTS.md](AGENTS.md) | Orientation for contributors and coding agents: rules, layout, tests, common tasks. |
 | [bench/NATIVE.md](bench/NATIVE.md) | Engine measurements and the design decisions behind them. |
 
-## Status
-
-| Milestone | State |
-|---|---|
-| **M0** spike | Done. The KYC model (`examples/kyc/kyc.ts`): deleting `"VerifyResult"` from `Rejected.ignore` reports `unhandled-event` at the TS `Rejected:` line, and restoring it passes. |
-| **M1** core subset | Done, including named handlers. Four self-checking semantics models exercise every construct (see Tests). 25 invalid models check the rejections. |
-| **M2** spans + output | Done: bug location, every trace step (sends and announces at the exact call that ran, handled events at their `on:` handler, state entries at the state), enum values printed by name, no generated-P location in any output, `--json` schema v1, exit codes 0/1/2/3. |
-| **M3** tutorials | Done: ClientServer, TwoPhaseCommit, EspressoMachine, FailureDetector and Raft are ported (`examples/tutorials/`) and give upstream's results, including with upstream's injected faults. |
-| **M4** liveness/perf | Liveness works: a run that ends in a hot state and a run that stays hot forever are both reported (`tests/liveness/`). `--workers N` runs schedules in parallel, with the same result for any worker count. Benchmarks and design notes: [`bench/NATIVE.md`](bench/NATIVE.md). |
-| **M5** npm | Not started. |
-
 ## Use
 
 ```bash
@@ -135,7 +124,7 @@ makes are visible to the handler after the call. Trace steps for sends inside a 
 point at the helper's `ctx.send`, whichever state called it. A function that takes a ctx
 but is neither a state's handler nor called by one is an error.
 
-## P tutorials (M3)
+## P tutorials
 
 `examples/tutorials/` ports five of P's tutorials (MIT, attribution and license in each file
 and in `LICENSE-P.txt`). Each gives upstream P's results, and `tests/tutorials.rs` pins
@@ -216,7 +205,7 @@ What the ports had to change, and why:
   locations, JSON shape, enum names in trace payloads, the exact send site when a state has
   several or the send is inside a ctx helper, and liveness (`tests/liveness/retry.ts`: passes with retries; without them the run
   ends hot; with a network that always drops it stays hot forever).
-- **Tutorials** (`tests/tutorials.rs`): the M3 results in the table above.
+- **Tutorials** (`tests/tutorials.rs`): the results in the tutorials table above.
 - **CLI contract** (`tests/cli.rs`): exit codes, JSON on stdout for bugs and errors, files
   with several tests, directory mode, `--emit-p`.
 
@@ -285,4 +274,6 @@ without a location. `scripts/check.sh` runs it on the repo's own TS files.
 
 TSP pins oxc `=0.161.0` and needs Rust ≥ 1.87.
 
-License: MIT OR Apache-2.0.
+License: MIT OR Apache-2.0, at your option ([LICENSE-MIT](LICENSE-MIT),
+[LICENSE-APACHE](LICENSE-APACHE)). The P tutorial ports in `examples/tutorials/` are MIT,
+from the P project ([LICENSE-P.txt](examples/tutorials/LICENSE-P.txt)).

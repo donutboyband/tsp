@@ -1,4 +1,4 @@
-//! M3: the P tutorial ports in `examples/tutorials/` give the same results as upstream P,
+//! The P tutorial ports in `examples/tutorials/` give the same results as upstream P,
 //! including with upstream's injected faults.
 
 use tsp_compiler::check::{check, Bug, CheckOptions, Status};

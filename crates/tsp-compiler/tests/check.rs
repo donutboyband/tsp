@@ -32,7 +32,7 @@ fn kyc_passes() {
     assert!(r.schedules > 0);
 }
 
-/// Milestone M0: deleting `ignore: ["VerifyResult"]` reports a bug; restoring it passes.
+/// The KYC model: deleting `ignore: ["VerifyResult"]` reports a bug; restoring it passes.
 #[test]
 fn kyc_without_ignore_reports_unhandled_event_at_the_ts_state() {
     let buggy = KYC.replace(
