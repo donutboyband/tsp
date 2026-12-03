@@ -1,7 +1,7 @@
 # Native engine against Snap Pea
 
 **Result:** with random schedules, the native engine (`tsp check --engine native`) costs
-**0.53× Snap Pea per schedule** (median over 8 tests; range 0.39–0.60×), after the
+**0.50× Snap Pea per schedule** (median over 8 tests; range 0.41–0.51×), after the
 optimizations below. It is faster on every test, by the most on the small tutorials. It finds the same
 bugs in about the same number of schedules. Neither engine finds the unreliable-Raft bug
 with random schedules in 20 × 20,000 tries; Snap Pea's default `auto` strategy does.
@@ -38,27 +38,31 @@ Random strategy, one worker, seeds 1–5, 2000 schedules per seed; medians over 
 
 | Test | Engine | ms | µs / schedule | steps / schedule | ns / step |
 |---|---|---|---|---|---|
-| tcSingleClientNoFailure | Snap Pea | 74 | 36.8 | 153 | 241 |
-|  | native | 29 | 14.6 | 132 | 111 |
-| tcMultipleClients | Snap Pea | 87 | 43.6 | 131 | 334 |
-|  | native | 42 | 21.2 | 116 | 183 |
-| tcCrazyUserUsingCoffeeMachine | Snap Pea | 15 | 7.7 | 35 | 221 |
-|  | native | 6 | 3.0 | 30 | 100 |
-| oneClientOneServerReliable | Snap Pea | 113 | 56.3 | 140 | 403 |
-|  | native | 62 | 31.1 | 151 | 207 |
-| threeClientsOneServerReliable | Snap Pea | 321 | 160.7 | 410 | 392 |
-|  | native | 191 | 95.7 | 473 | 202 |
-| oneClientThreeServersReliable | Snap Pea | 631 | 315.6 | 630 | 506 |
-|  | native | 339 | 169.4 | 613 | 278 |
-| twoClientsThreeServersReliable | Snap Pea | 1403 | 701.6 | 1454 | 482 |
-|  | native | 751 | 375.3 | 1375 | 273 |
-| oneClientFiveServersReliable | Snap Pea | 2132 | 1065.9 | 1679 | 636 |
-|  | native | 1108 | 553.9 | 1553 | 356 |
+| tcSingleClientNoFailure | Snap Pea | 73 | 36.5 | 153 | 239 |
+|  | native | 30 | 15.1 | 131 | 115 |
+| tcMultipleClients | Snap Pea | 86 | 43.2 | 131 | 330 |
+|  | native | 44 | 21.9 | 115 | 190 |
+| tcCrazyUserUsingCoffeeMachine | Snap Pea | 16 | 7.9 | 35 | 227 |
+|  | native | 7 | 3.3 | 28 | 117 |
+| oneClientOneServerReliable | Snap Pea | 118 | 59.1 | 140 | 423 |
+|  | native | 55 | 27.7 | 108 | 255 |
+| threeClientsOneServerReliable | Snap Pea | 333 | 166.4 | 410 | 406 |
+|  | native | 167 | 83.3 | 313 | 267 |
+| oneClientThreeServersReliable | Snap Pea | 637 | 318.5 | 630 | 507 |
+|  | native | 320 | 160.1 | 534 | 301 |
+| twoClientsThreeServersReliable | Snap Pea | 1404 | 702.2 | 1454 | 483 |
+|  | native | 710 | 354.9 | 1212 | 293 |
+| oneClientFiveServersReliable | Snap Pea | 2158 | 1078.9 | 1679 | 644 |
+|  | native | 1063 | 531.7 | 1445 | 368 |
 
-native / Snap Pea per schedule: median 0.53× (range 0.39–0.60×)
+native / Snap Pea per schedule: median 0.50× (range 0.41–0.51×)
+
+This run is after the announce fix and the per-step work budget. It came out at 0.50×,
+from 0.53×: an announce no longer takes a step of its own (five-server Raft runs 1,445
+steps per schedule, from 1,553), and the budget's counter doesn't show.
 
 Before the optimizations below, the same run gave 0.98× (range 0.54–1.27×), with
-`oneClientFiveServersReliable` at 1,381 µs per schedule; it is now 554.
+`oneClientFiveServersReliable` at 1,381 µs per schedule; it is now 532.
 
 ### Optimizations
 

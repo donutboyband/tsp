@@ -55,7 +55,10 @@ impl Ord for Value {
             (Null, Null) => Ordering::Equal,
             (Bool(a), Bool(b)) => a.cmp(b),
             (Int(a), Int(b)) => a.cmp(b),
-            (Float(a), Float(b)) => a.total_cmp(b),
+            // A total order, so floats can be set elements and map keys; `-0.0` and `0.0`
+            // are the same key, as in Snap Pea. Comparisons in the model use IEEE rules
+            // instead (`compile::compare`).
+            (Float(a), Float(b)) => (a + 0.0).total_cmp(&(b + 0.0)),
             (Str(a), Str(b)) => a.cmp(b),
             (Enum(a, x), Enum(b, y)) => (a, x).cmp(&(b, y)),
             (Machine(a), Machine(b)) => a.cmp(b),

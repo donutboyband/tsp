@@ -292,3 +292,13 @@ export const tcPing = test({ main: M, machines: [M] });
         b.message
     );
 }
+
+/// Floats compare by IEEE rules, as in P: `-0.0` equals `0.0`.
+#[test]
+fn floats_compare_as_in_p() {
+    let src = source("tests/native/floats.ts");
+    let theirs = run(&src, None, Engine::Snappea, 1, 1);
+    let ours = run(&src, None, Engine::Native, 1, 1);
+    assert_eq!(outcome(&theirs), "pass");
+    assert_eq!(outcome(&ours), outcome(&theirs));
+}

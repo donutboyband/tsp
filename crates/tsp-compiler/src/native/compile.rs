@@ -682,6 +682,17 @@ fn is_bool(op: BinOp) -> bool {
     is_cmp(op) || matches!(op, BinOp::And | BinOp::Or)
 }
 
+fn fcmp(op: BinOp, l: f64, r: f64) -> bool {
+    match op {
+        BinOp::Eq => l == r,
+        BinOp::Ne => l != r,
+        BinOp::Lt => l < r,
+        BinOp::Le => l <= r,
+        BinOp::Gt => l > r,
+        _ => l >= r,
+    }
+}
+
 #[inline(always)]
 fn icmp(op: BinOp, l: i64, r: i64) -> bool {
     match op {
@@ -694,10 +705,15 @@ fn icmp(op: BinOp, l: i64, r: i64) -> bool {
     }
 }
 
+/// A comparison, as P makes it. Two floats compare by IEEE rules, as in Snap Pea: `-0.0`
+/// equals `0.0`, and NaN is unequal and unordered to everything, itself included. Other
+/// values use [`Value`]'s total order.
 #[inline(always)]
-fn compare(op: BinOp, l: &Value, r: &Value) -> bool {
-    if let (Value::Int(x), Value::Int(y)) = (l, r) {
-        return icmp(op, *x, *y);
+pub(super) fn compare(op: BinOp, l: &Value, r: &Value) -> bool {
+    match (l, r) {
+        (Value::Int(x), Value::Int(y)) => return icmp(op, *x, *y),
+        (Value::Float(x), Value::Float(y)) => return fcmp(op, *x, *y),
+        _ => {}
     }
     match op {
         BinOp::Eq => l == r,

@@ -532,12 +532,9 @@ impl<'c> Runtime<'c> {
     ) -> R<Value> {
         use Value::{Bool, Float, Int};
         Ok(match (op, &l, &r) {
-            (BinOp::Eq, ..) => Bool(l == r),
-            (BinOp::Ne, ..) => Bool(l != r),
-            (BinOp::Lt, ..) => Bool(l < r),
-            (BinOp::Le, ..) => Bool(l <= r),
-            (BinOp::Gt, ..) => Bool(l > r),
-            (BinOp::Ge, ..) => Bool(l >= r),
+            (BinOp::Eq | BinOp::Ne | BinOp::Lt | BinOp::Le | BinOp::Gt | BinOp::Ge, ..) => {
+                Bool(super::compile::compare(op, &l, &r))
+            }
             (BinOp::Add, Int(x), Int(y)) => Int(x.wrapping_add(*y)),
             (BinOp::Sub, Int(x), Int(y)) => Int(x.wrapping_sub(*y)),
             (BinOp::Mul, Int(x), Int(y)) => Int(x.wrapping_mul(*y)),
