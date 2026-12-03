@@ -141,6 +141,12 @@ Comparisons such as `logsA[i] !== logsB[i]` already read both elements in place
 (`with2` in `compile.rs`), so they copy nothing. Most of what remains as copying is frame
 setup: each handler or function call fills a pooled frame with its locals' defaults and
 drops them on release, about 12% of the run in total.
+Replacing the defaults of locals that are always set before they are read with `null`
+(so no default collection is shared and released) made no measurable difference in a
+paired A/B (0.996× on five-server Raft), so it was dropped. Raft's frames are small (3–9
+slots for most bodies, 20 at most); the cost is the number of frames, a few thousand per
+schedule at roughly 25 ns each. Cutting it would take a single value stack instead of
+pooled frames, or running some calls without a frame.
 
 ## Search strategies
 
