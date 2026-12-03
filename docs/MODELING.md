@@ -35,7 +35,7 @@ not proof: "no bugs in 10,000 schedules" is strong evidence, not a guarantee.
 |---|---|---|
 | `const E = events<{ Pay: {...}; Done: void }>()` | `event` declarations | One event map per model; every send and handler is typed against it. |
 | `machine(E)({ vars, initial, states })` | `machine` | `vars` gives initial values (and the types). |
-| `states: { S: { entry, exit, on, ignore, defer, waiting } }` | `state S { entry; exit; on e do; ignore; defer }` | `on` maps event names to `(ctx, payload) => void`. `waiting: true` marks a blocking wait (P's `receive`). |
+| `states: { S: { entry, exit, on, ignore, defer, waiting } }` | `state S { entry; exit; on e do; ignore; defer }` | `on` maps event names to `(ctx, payload) => void`. `waiting: true` marks a state as a wait: a run that ends there is a deadlock. |
 | `spec(E)({ observes, vars, initial, states })` | `spec ... observes` | States may be `hot: true` (must leave) or `cold: true`. |
 | `export const tcX = test({ main, machines, assert })` | `test tcX [main=...]: assert ... in (union ...)` | The export name is the test name. `machines` lists every machine the test can create. |
 

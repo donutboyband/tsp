@@ -1,7 +1,7 @@
 // Port of the P tutorial "1_ClientServer" (https://github.com/p-org/P, Tutorial/1_ClientServer).
 // Copyright (c) 2015 P Developers, MIT License (see LICENSE-P.txt). Changes from upstream:
-// - `ReadBankBalance` used a blocking `receive`; BankServer waits in its own state instead,
-//   deferring other requests, which is what `receive` does.
+// - `ReadBankBalance` (a function that sends and receives) is inlined in BankServer's
+//   handler: TSP's ctx helpers can't receive.
 // - The `AbstractBankServer -> BankServer` module swap is a driver that creates the
 //   abstract server.
 // - Upstream's "Hint 3" is applied: each client makes at most four withdrawals, so request
@@ -132,8 +132,6 @@ export const BankServer = machine(E)({
   vars: {
     database: null as MachineId | null,
     initialBalance: new Map<number, number>() as ReadonlyMap<number, number>,
-    // the request waiting for its balance read (at most one)
-    pending: [] as ReadonlyArray<WithDrawReq>,
   },
   initial: "Init",
   states: {
@@ -147,19 +145,9 @@ export const BankServer = machine(E)({
     WaitForWithdrawRequests: {
       on: {
         eWithDrawReq: (ctx, wReq) => {
-          ctx.update({ pending: [wReq] });
+          // ReadBankBalance
           ctx.send(ctx.vars.database!, "eReadQuery", { accountId: wReq.accountId });
-          ctx.goto("ReadingBalance");
-        },
-      },
-    },
-    // Upstream's blocking `receive`: other requests wait until the balance arrives.
-    ReadingBalance: {
-      waiting: true,
-      defer: ["eWithDrawReq"],
-      on: {
-        eReadQueryResp: (ctx, resp) => {
-          const wReq = ctx.vars.pending[0]!;
+          const resp = ctx.receive("eReadQueryResp");
           const currentBalance = resp.balance;
           if (currentBalance - wReq.amount >= 10) {
             ctx.send(ctx.vars.database!, "eUpdateQuery", {
@@ -180,7 +168,6 @@ export const BankServer = machine(E)({
               rId: wReq.rId,
             });
           }
-          ctx.goto("WaitForWithdrawRequests");
         },
       },
     },

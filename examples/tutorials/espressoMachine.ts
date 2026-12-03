@@ -1,7 +1,7 @@
 // Port of the P tutorial "3_EspressoMachine" (https://github.com/p-org/P, Tutorial/3_EspressoMachine).
 // Copyright (c) 2015 P Developers, MIT License (see LICENSE-P.txt). Changes from upstream:
-// - Each blocking `receive` is a `waiting` state that handles the events it names and
-//   defers the others, which is what `receive` does.
+// - WaitForUser and WaitForCoffeeMakerToBeReady (functions that receive) are inlined:
+//   TSP's ctx helpers can't receive.
 // - PerformOperationOnCoffeeMaker is a ctx helper shared by both users.
 // - Events whose payload was a bare value carry an object.
 // Upstream's results, which `tests/tutorials.rs` checks: tcSaneUserUsingCoffeeMachine and
@@ -97,23 +97,14 @@ export const CoffeeMakerControlPanel = machine(E)({
     Init: {
       entry: (ctx) => {
         ctx.update({ coffeeMaker: ctx.new(EspressoCoffeeMaker, { controller: ctx.self }) });
+        // WaitForUser
+        ctx.receive({
+          eCoffeeMachineUser: (e) => {
+            ctx.update({ currentUser: e.user });
+          },
+        });
+        ctx.goto("WarmUpCoffeeMaker");
       },
-      // WaitForUser: upstream's `receive`
-      waiting: true,
-      on: {
-        eCoffeeMachineUser: (ctx, e) => {
-          ctx.update({ currentUser: e.user });
-          ctx.goto("WarmUpCoffeeMaker");
-        },
-      },
-      defer: [
-        "eEspressoButtonPressed",
-        "eSteamerButtonOff",
-        "eSteamerButtonOn",
-        "eOpenGroundsDoor",
-        "eCloseGroundsDoor",
-        "eResetCoffeeMaker",
-      ],
     },
     WarmUpCoffeeMaker: {
       entry: (ctx) => {
@@ -312,39 +303,27 @@ export const SaneUser = machine(E)({
     },
     LetsMakeCoffee: {
       entry: (ctx) => {
-        if (ctx.vars.cups > 0) {
-          ctx.goto("WaitForCoffeeMakerToBeReady");
+        while (ctx.vars.cups > 0) {
+          // WaitForCoffeeMakerToBeReady
+          ctx.receive({
+            eCoffeeMakerReady: () => {},
+            eCoffeeMakerError: () => {
+              ctx.halt();
+            },
+          });
+          performOperationOnCoffeeMaker(ctx, ctx.vars.coffeeMakerPanel!, "CM_PressEspressoButton");
+          ctx.receive({
+            eEspressoCompleted: () => {
+              ctx.update({ cups: ctx.vars.cups - 1 });
+            },
+            eCoffeeMakerError: () => {
+              performOperationOnCoffeeMaker(ctx, ctx.vars.coffeeMakerPanel!, "CM_PressResetButton");
+            },
+          });
         }
         performOperationOnCoffeeMaker(ctx, ctx.vars.coffeeMakerPanel!, "CM_ClearGrounds");
         ctx.halt();
       },
-    },
-    // upstream's WaitForCoffeeMakerToBeReady: `receive`
-    WaitForCoffeeMakerToBeReady: {
-      waiting: true,
-      on: {
-        eCoffeeMakerReady: (ctx) => {
-          performOperationOnCoffeeMaker(ctx, ctx.vars.coffeeMakerPanel!, "CM_PressEspressoButton");
-          ctx.goto("WaitForEspresso");
-        },
-        eCoffeeMakerError: (ctx) => ctx.halt(),
-      },
-      defer: ["eEspressoCompleted"],
-    },
-    // the `receive` after pressing the espresso button
-    WaitForEspresso: {
-      waiting: true,
-      on: {
-        eEspressoCompleted: (ctx) => {
-          ctx.update({ cups: ctx.vars.cups - 1 });
-          ctx.goto("LetsMakeCoffee");
-        },
-        eCoffeeMakerError: (ctx) => {
-          performOperationOnCoffeeMaker(ctx, ctx.vars.coffeeMakerPanel!, "CM_PressResetButton");
-          ctx.goto("LetsMakeCoffee");
-        },
-      },
-      defer: ["eCoffeeMakerReady"],
     },
   },
 });

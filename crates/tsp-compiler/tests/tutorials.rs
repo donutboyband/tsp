@@ -106,11 +106,12 @@ fn two_phase_commit() {
     assert_eq!(b.kind, "deadlock");
     assert_eq!(b.machine.as_deref(), Some("Client"));
     assert_eq!(b.state.as_deref(), Some("ConfirmTransaction"));
-    // Upstream's documented result, without the deadlock check: the Progress liveness bug.
+    // Upstream's documented result, from before P checked for deadlocks: the Progress
+    // liveness bug. With the read-back skipped, no client waits, and the liveness bug shows.
     let no_wait = inject(
         &src,
-        "    ConfirmTransaction: {\n      waiting: true,\n",
-        "    ConfirmTransaction: {\n",
+        "if (ctx.vars.writeStatus === \"SUCCESS\")",
+        "if (ctx.vars.writeStatus === \"TIMEOUT\" && ctx.vars.N < 0)",
     );
     let b = bug(
         "twoPhaseCommit.ts",

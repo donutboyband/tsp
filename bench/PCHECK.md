@@ -89,8 +89,8 @@ Caveats:
 - On 2PC tcMultipleClientsWithFailure, P 3.1 reports a deadlock: a participant has been
   shut down, a client's read request is forwarded to it and dropped, and the client waits
   in P's blocking `receive` with nothing else able to run. TSP reports the same deadlock
-  for a machine left in a `waiting` state, which the port uses for that `receive`. Before
-  TSP had `waiting` states it couldn't report this, and TSP random found nothing on this
+  for a machine left waiting in a `ctx.receive` (the port's version of that `receive`).
+  Before TSP checked for deadlocks it couldn't report this, and TSP random found nothing on this
   test in 10,000 schedules. TSP `auto` also finds upstream's documented bug, `Progress`
   hot in `WaitForResponses`, reached when the timer's `choose(10)` never comes up 0
   (skewed choices make that likely).

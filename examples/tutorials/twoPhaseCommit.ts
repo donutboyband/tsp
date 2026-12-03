@@ -2,7 +2,7 @@
 // with Tutorial/Common/Timer and Tutorial/Common/FailureInjector).
 // Copyright (c) 2015 P Developers, MIT License (see LICENSE-P.txt). Changes from upstream:
 // - Events whose payload was a bare int (eCommitTrans, eAbortTrans, ...) carry an object.
-// - The client's blocking `receive` is a `waiting` state for the read response.
+// - ConfirmTransaction takes the write response from a var: TSP's goto carries no payload.
 // - Coordinator functions (DoGlobalCommit, DoGlobalAbort, BroadcastToAllParticipants) are ctx
 //   helpers. P's `event`/`any` broadcast becomes one broadcast per event. The shared test
 //   setup is a named handler.
@@ -398,6 +398,7 @@ export const Client = machine(E)({
   vars: {
     coordinator: null as MachineId | null,
     currTransaction: { key: "", val: 0, transId: 0 } as Trans,
+    writeStatus: "ERROR" as TransStatus,
     N: 0,
     id: 0,
   },
@@ -412,34 +413,31 @@ export const Client = machine(E)({
       },
       on: {
         eWriteTransResp: (ctx, writeResp) => {
-          if (writeResp.status === "SUCCESS") {
-            ctx.send(ctx.vars.coordinator!, "eReadTransReq", { client: ctx.self, key: ctx.vars.currTransaction.key });
-            ctx.goto("ConfirmTransaction");
-          }
-          // has more work to do?
-          if (ctx.vars.N > 0) {
-            ctx.update({ N: ctx.vars.N - 1 });
-            ctx.goto("SendWriteTransaction");
-          }
-          ctx.goto("Done");
+          ctx.update({ writeStatus: writeResp.status });
+          ctx.goto("ConfirmTransaction");
         },
       },
     },
-    // Upstream's `receive`: wait for the read of the key just written.
     ConfirmTransaction: {
-      waiting: true,
-      on: {
-        eReadTransResp: (ctx, readResp) => {
-          ctx.assert(
-            readResp.key === ctx.vars.currTransaction.key && readResp.val === ctx.vars.currTransaction.val,
-            `Record read is not same as what was written by the client:: read - ${readResp.val}, written - ${ctx.vars.currTransaction.val}`,
-          );
-          if (ctx.vars.N > 0) {
-            ctx.update({ N: ctx.vars.N - 1 });
-            ctx.goto("SendWriteTransaction");
-          }
-          ctx.goto("Done");
-        },
+      entry: (ctx) => {
+        // if the write was successful, read the key back and check the value
+        if (ctx.vars.writeStatus === "SUCCESS") {
+          ctx.send(ctx.vars.coordinator!, "eReadTransReq", { client: ctx.self, key: ctx.vars.currTransaction.key });
+          ctx.receive({
+            eReadTransResp: (readResp) => {
+              ctx.assert(
+                readResp.key === ctx.vars.currTransaction.key && readResp.val === ctx.vars.currTransaction.val,
+                `Record read is not same as what was written by the client:: read - ${readResp.val}, written - ${ctx.vars.currTransaction.val}`,
+              );
+            },
+          });
+        }
+        // has more work to do?
+        if (ctx.vars.N > 0) {
+          ctx.update({ N: ctx.vars.N - 1 });
+          ctx.goto("SendWriteTransaction");
+        }
+        ctx.goto("Done");
       },
     },
     Done: {},
