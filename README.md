@@ -213,17 +213,7 @@ Robustness: `find ~/code -name '*.ts' | cargo run --release --example corpus` lo
 arbitrary TS. Over about 29,000 real-world files it reports no panics and no diagnostic
 without a location. `scripts/check.sh` runs it on the repo's own TS files.
 
-## Known gaps and next steps
-
-1. Optional objects (`T | null` for non-machine `T`), P's `any` and `event` values, and
-   locals declared without a value.
-2. A warning for a var aliased by a local while it is updated in place would catch the
-   copies described in docs/MODELING.md's gotchas, including an inner map built in a `const`
-   before a nested update.
-3. Show `console.log` output in traces: it lowers to P's `print`, but the engine evaluates
-   it and drops the result.
-4. An exhaustive mode for small models, so a pass can say "proved" instead of "no bugs in
-   N schedules".
+## Requirements and license
 
 TSP pins oxc `=0.161.0` and needs Rust ≥ 1.87.
 
