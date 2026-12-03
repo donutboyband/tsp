@@ -156,32 +156,6 @@ What the ports had to change, and why:
 - **Optional objects** (`tWithDrawReq` before the first request) are a one-element array,
   because v1 only supports `MachineId | null`.
 
-## Tests
-
-`cargo test` runs:
-
-- **Semantics models** (`tests/semantics/*.ts`): self-checking models whose `ctx.assert`s
-  state what the TS means (integer division, enums, spread, collection helpers, short
-  circuits, update order, loops, shadowing, raise, defer, exit, init fields, choose, named
-  handlers, ctx helpers). They
-  must pass. Then *each* assert is negated in turn, and the checker must report a bug at
-  exactly that line with no generated-P location in the output. This catches lowering that
-  produces P with different meaning.
-- **Goldens**: `tests/lower/*.ts → *.p` and
-  `tests/invalid/*.ts → *.stderr` (each must fail, every diagnostic located). Regenerate with
-  `UPDATE=1 cargo test`.
-- **End-to-end** (`tests/check.rs`): the KYC bug with 1 and 4 workers, spec assertion
-  locations, JSON shape, enum names in trace payloads, the exact send site when a state has
-  several or the send is inside a ctx helper, and liveness (`tests/liveness/retry.ts`: passes with retries; without them the run
-  ends hot; with a network that always drops it stays hot forever).
-- **Tutorials** (`tests/tutorials.rs`): the results in the tutorials table above.
-- **CLI contract** (`tests/cli.rs`): exit codes, JSON on stdout for bugs and errors, files
-  with several tests, directory mode, `--emit-p`.
-
-Robustness: `find ~/code -name '*.ts' | cargo run --release --example corpus` lowers
-arbitrary TS. Over about 29,000 real-world files it reports no panics and no diagnostic
-without a location. `scripts/check.sh` runs it on the repo's own TS files.
-
 ## Requirements and license
 
 TSP pins oxc `=0.161.0` and needs Rust ≥ 1.87.
