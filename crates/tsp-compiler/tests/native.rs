@@ -180,7 +180,23 @@ fn pct_finds_the_raft_bug() {
         panic!("expected the Raft bug with 4 workers, got {c:?}")
     };
     assert_eq!((a.schedules, &b.message), (c.schedules, &d.message));
-    // `auto` mixes random and PCT schedules, and finds it too.
+    // `auto` mixes random, PCT and POS schedules, and finds it too.
     let e = run_with(&src, tc, Engine::Native, 1, 1, Strategy::Auto, 20_000);
     assert!(matches!(e.status, Status::Bug(_)), "{e:?}");
+}
+
+#[test]
+fn pos_finds_the_raft_bug() {
+    let src = tutorial("raft.ts");
+    let tc = Some("oneClientFiveServersUnreliable");
+    let a = run_with(&src, tc, Engine::Native, 1, 1, Strategy::Pos, 20_000);
+    let Status::Bug(b) = &a.status else {
+        panic!("expected the Raft bug, got {a:?}")
+    };
+    assert_eq!(b.machine.as_deref(), Some("SafetyLeaderCompleteness"));
+    let c = run_with(&src, tc, Engine::Native, 1, 4, Strategy::Pos, 20_000);
+    let Status::Bug(d) = &c.status else {
+        panic!("expected the Raft bug with 4 workers, got {c:?}")
+    };
+    assert_eq!((a.schedules, &b.message), (c.schedules, &d.message));
 }

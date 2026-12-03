@@ -44,10 +44,13 @@ pub struct Plan {
     length: usize,
 }
 
-/// PCT depths: priority change points per schedule. `auto` cycles through them with
-/// random schedules in between, and skews every schedule's random choices (low for one
-/// round of the cycle, high for the next).
+/// PCT depths: priority change points per schedule. `auto` cycles through a random
+/// schedule, PCT at each of these depths and a POS schedule, and skews every schedule's
+/// random choices (low for one round of the cycle, high for the next).
 pub const PCT_DEPTHS: [usize; 2] = [10, 20];
+
+/// Schedules in one round of `auto`'s cycle.
+const AUTO_CYCLE: usize = PCT_DEPTHS.len() + 2;
 
 impl Plan {
     pub fn new(code: &code::Code, test: &code::Test, opts: &CheckOptions) -> Plan {
@@ -85,10 +88,21 @@ impl Plan {
         match self.strategy {
             Strategy::Random => None,
             Strategy::Pct => Some(PCT_DEPTH),
-            Strategy::Auto => match i % (PCT_DEPTHS.len() + 1) {
+            Strategy::Pos => None,
+            Strategy::Auto => match i % AUTO_CYCLE {
                 0 => None,
-                k => Some(PCT_DEPTHS[k - 1]),
+                k if k <= PCT_DEPTHS.len() => Some(PCT_DEPTHS[k - 1]),
+                _ => None,
             },
+        }
+    }
+
+    /// Whether schedule `i` is a POS schedule (when it isn't PCT).
+    fn pos(&self, i: usize) -> bool {
+        match self.strategy {
+            Strategy::Pos => true,
+            Strategy::Auto => i % AUTO_CYCLE == AUTO_CYCLE - 1,
+            _ => false,
         }
     }
 
@@ -117,11 +131,13 @@ impl Plan {
         let mut rt = run::Runtime::new(code, schedule_seed(seed, i), trace);
         if self.strategy == Strategy::Auto {
             // Half the schedules lean low, half high, alternating with the depth cycle.
-            let high = (i / (PCT_DEPTHS.len() + 1)) % 2 == 1;
+            let high = (i / AUTO_CYCLE) % 2 == 1;
             rt = rt.with_skew(high);
         }
         let (mut rt, lim) = match depth {
             Some(d) => (rt.with_pct(d, self.length), self.unfair),
+            // POS can starve a machine whose action races with nothing: unfair.
+            None if self.pos(i) => (rt.with_pos(), self.unfair),
             None => (rt, self.fair),
         };
         rt.run(test, lim);

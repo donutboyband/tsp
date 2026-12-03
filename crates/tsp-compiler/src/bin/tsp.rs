@@ -1,7 +1,7 @@
 //! The `tsp` CLI (SPEC §9).
 //!
 //!   tsp check <file.ts|dir> [--test <name>] [--schedules N] [--max-steps N] [--seed N]
-//!                       [--workers N] [--strategy auto|random|pct] [--engine snappea|native]
+//!                       [--workers N] [--strategy auto|random|pct|pos] [--engine snappea|native]
 //!                       [--json] [--emit-p <dir>]
 //!   tsp lower <file.ts> [-o out.p]
 //!   tsp list-tests <file.ts> [--json]
@@ -20,7 +20,7 @@ use tsp_compiler::report;
 
 const USAGE: &str = "usage:
   tsp check <file.ts|dir> [--test <name>] [--schedules N] [--max-steps N] [--seed N] [--workers N]
-            [--strategy auto|random|pct] [--engine snappea|native] [--json] [--emit-p <dir>]
+            [--strategy auto|random|pct|pos] [--engine snappea|native] [--json] [--emit-p <dir>]
   tsp lower <file.ts> [-o out.p]
   tsp list-tests <file.ts> [--json]
 

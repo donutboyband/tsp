@@ -47,11 +47,13 @@ cargo build --release
   exhaustive search where one can finish, then guided sampling. `--strategy random` samples
   independent random schedules. Random sampling misses some tutorial bugs that auto finds.
   `--strategy pct` runs PCT (random machine priorities, 10 priority change points per
-  schedule), which reaches deep orderings such as the Raft bug.
+  schedule), which reaches deep orderings such as the Raft bug. `--strategy pos` runs POS
+  (partial order sampling: random priorities per pending action, redrawn for the actions
+  that race with the one that ran).
 - `--engine native` (experimental) checks with tsp's own engine instead of Snap Pea: it
   runs the IR directly, with the same specs, liveness rules and trace format. Its
-  strategies are `random`, `pct` and `auto`. `auto` takes turns between a random schedule
-  and PCT at depths 10 and 20, and skews each schedule's `$` and `choose` toward low or
+  strategies are `random`, `pct`, `pos` and `auto`. `auto` takes turns between a random
+  schedule, PCT at depths 10 and 20, and POS, and skews each schedule's `$` and `choose` toward low or
   high values, as Snap Pea's portfolio does. It reproduces every tutorial result
   (`TSP_TEST_ENGINE=native cargo test --test tutorials`), Raft's bug included. Snap Pea
   stays the default and the reference.

@@ -185,6 +185,28 @@ impl Pct {
     }
 }
 
+/// POS (partial order sampling): every machine's next action has a random priority and
+/// the highest enabled one runs. After it runs, it and the actions that race with it
+/// (other actions on the same machine's queue) draw new priorities; the rest keep
+/// theirs. Racing actions are then ordered at random each time, while independent ones
+/// don't reshuffle the schedule, so different orders of conflicting steps come up far
+/// more evenly than under a random walk.
+struct Pos {
+    prio: Vec<u64>,
+}
+
+impl Pos {
+    fn pick(&mut self, rng: &mut Rng, machines: usize, enabled: &[usize]) -> usize {
+        while self.prio.len() < machines {
+            self.prio.push(rng.next());
+        }
+        *enabled
+            .iter()
+            .max_by_key(|&&m| self.prio[m])
+            .expect("an enabled machine")
+    }
+}
+
 #[derive(Debug, Clone, Copy)]
 pub struct Limits {
     /// Steps per schedule.
@@ -230,6 +252,7 @@ pub struct Runtime<'c> {
     pub steps: usize,
     enabled: Vec<usize>,
     pct: Option<Pct>,
+    pos: Option<Pos>,
     /// Whether each machine can run, kept up to date for the machines in `dirty`.
     can_run: Vec<bool>,
     /// Machines whose `can_run` may have changed: the one that ran, an event's target, a
@@ -255,6 +278,7 @@ impl<'c> Runtime<'c> {
             steps: 0,
             enabled: Vec::new(),
             pct: None,
+            pos: None,
             frames: Vec::new(),
             can_run: Vec::new(),
             dirty: Vec::new(),
@@ -297,6 +321,23 @@ impl<'c> Runtime<'c> {
             u.powi(4)
         };
         ((v * n as f64) as usize).min(n - 1)
+    }
+
+    pub fn with_pos(mut self) -> Self {
+        self.pos = Some(Pos { prio: Vec::new() });
+        self
+    }
+
+    /// The machine whose queue `m`'s next step acts on: the target of a send it is about
+    /// to make seen, a machine it created starting, or its own queue. `None` for an
+    /// announce, which only specs see.
+    fn next_target(&self, m: usize) -> Option<usize> {
+        match self.machines[m].outbox.front() {
+            Some(Action::Send { target, .. }) => Some(*target as usize - 1),
+            Some(Action::Create(id)) => Some(*id as usize - 1),
+            Some(Action::Announce { .. }) => None,
+            None => Some(m),
+        }
     }
 
     pub fn with_pct(mut self, depth: usize, length: usize) -> Self {
@@ -1096,10 +1137,22 @@ impl<'c> Runtime<'c> {
                 self.enabled = enabled;
                 return Ok(());
             }
-            let m = match &mut self.pct {
-                Some(p) => p.pick(&mut self.rng, self.machines.len(), &enabled, self.steps),
-                None => enabled[self.rng.below(enabled.len())],
+            let m = match (&mut self.pct, &mut self.pos) {
+                (Some(p), _) => p.pick(&mut self.rng, self.machines.len(), &enabled, self.steps),
+                (_, Some(p)) => p.pick(&mut self.rng, self.machines.len(), &enabled),
+                _ => enabled[self.rng.below(enabled.len())],
             };
+            if let Some(mut pos) = self.pos.take() {
+                // Redraw the priorities of the actions that race with this one, before
+                // it runs and changes what the machines do next.
+                let t = self.next_target(m);
+                for &n in &enabled {
+                    if n == m || (t.is_some() && self.next_target(n) == t) {
+                        pos.prio[n] = self.rng.next();
+                    }
+                }
+                self.pos = Some(pos);
+            }
             self.enabled = enabled;
             self.dirty.push(m);
             self.step(m)?;

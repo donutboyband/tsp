@@ -55,6 +55,9 @@ pub enum Strategy {
     /// PCT: random machine priorities with [`PCT_DEPTH`] priority change points per
     /// schedule, which reaches deep orderings far more often than random.
     Pct,
+    /// POS (partial order sampling): random priorities per pending action, redrawn for
+    /// the actions that race with the one that ran.
+    Pos,
 }
 
 /// Priority change points per PCT schedule.
@@ -67,8 +70,9 @@ impl std::str::FromStr for Strategy {
             "auto" => Ok(Strategy::Auto),
             "random" => Ok(Strategy::Random),
             "pct" => Ok(Strategy::Pct),
+            "pos" => Ok(Strategy::Pos),
             other => Err(format!(
-                "unknown strategy `{other}`: use auto, random or pct"
+                "unknown strategy `{other}`: use auto, random, pct or pos"
             )),
         }
     }
@@ -263,6 +267,7 @@ pub fn check(lowered: &Lowered, opts: &CheckOptions) -> CheckReport {
             Strategy::Auto => StrategyKind::Auto,
             Strategy::Random => StrategyKind::Random,
             Strategy::Pct => StrategyKind::Pct,
+            Strategy::Pos => StrategyKind::Pos,
         },
         strategy_bound: if opts.strategy == Strategy::Pct {
             PCT_DEPTH
