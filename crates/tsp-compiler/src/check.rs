@@ -28,7 +28,7 @@ pub enum Engine {
     /// Snap Pea, on the generated P.
     #[default]
     Snappea,
-    /// The experimental native engine ([`crate::native`]), on the IR. Random schedules only.
+    /// The experimental native engine ([`crate::native`]), on the IR.
     Native,
 }
 

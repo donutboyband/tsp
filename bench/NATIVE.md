@@ -246,6 +246,70 @@ to the bug (all 10 seeds found it unless noted):
 - Results stay the same with any number of workers: each schedule's kind and seed come
   from its index.
 
+### A benchmark of injected bugs
+
+Four bugs, three of them the same Raft bug, are too few to tune a search on. `search_bench`
+(`crates/tsp-compiler/examples/search_bench.rs`) injects small bugs into the tutorials'
+passing tests: a flipped comparison, `&&` for `||`, an off-by-one, a flipped boolean, a
+dropped one-line send. It keeps the mutants that still lower, screens each with random,
+PCT, POS and `auto` schedules (2 seeds, 3,000 schedules each), and keeps those that some
+strategy finds but not within 5 schedules every time. Screening with every strategy
+keeps the corpus from favoring the one being tuned. Of 138 sampled mutants, 109 were never
+found (most change code the tests don't reach, or change nothing observable), 16 were
+trivial and 13 were kept, in `bench/search-corpus.json`.
+
+```bash
+cargo run --release --example search_bench -- make-corpus   # about 5 minutes
+cargo run --release --example search_bench -- run --seeds 20 --cap 5000 --out results.tsv
+```
+
+`run` checks the 13 mutants and the 4 hard tutorial bugs over 20 seeds each, at most
+5,000 schedules per run, one worker per run on 4 threads (about 20 s). It reports the
+share found and the geometric mean, over cases, of the median schedules to the bug,
+counting a miss as twice the cap. Both runners cap their own memory (`--max-rss-mb`,
+3 GB by default) and use at most 4 threads.
+
+The corpus tells strategies apart: several mutants are found by the first random
+schedule but never by PCT or POS, whose unfair schedules skip the liveness temperature
+check; others only by PCT or POS.
+
+### Drawing settings per schedule: no better
+
+`auto` cycles through fixed settings: random, PCT 10, PCT 20, POS, with a skew that
+alternates between low and high each round (a bool takes its unlikely value once in 8,
+and `choose(n)` leans to the fourth power). Drawing settings per schedule instead mixes
+more kinds of schedule, and often beats a single tuned setting elsewhere. Three
+variants, each from a stream seeded by the schedule's index:
+
+| Variant | Corpus: found | Corpus: geo-mean schedules | Hard bugs: geo-mean schedules |
+|---|---|---|---|
+| Fixed cycle (kept) | 221/260 | **28.3** | 94.9 |
+| Kind (1:2:1), PCT depth (5–30) and skew strength (1 in 4/8/16; power 2/4/8) all drawn | 220/260 | 57.0 | 91.1 |
+| Fixed kind order; depth and skew strength drawn | 223/260 | 35.6 | 87.5 |
+| Fixed kind order; only the depth drawn | 222/260 | 29.9 | 91.1 |
+
+- Drawing the kind lost the cycle's first schedule, a fair random one, which finds
+  several mutants at once: their medians went from 1 to 3–4 schedules.
+- Varying the skew strength slowed the espresso mutants, whose bugs depend on how the
+  user's random choices fall (54 to 314 schedules at the median for one).
+- Drawing only the depth came out even. Single cases swing by up to about 75% between
+  variants that shouldn't affect them (the two-client Raft bug: 168 and 292), so with 20
+  seeds a difference under about a third on one case is noise.
+
+So `auto` keeps its fixed cycle. The settings now go through `Plan::settings` (a `Kind`
+and a `Skew` per schedule), so trying another mix is a small change measured with
+`search_bench`.
+
+### Endless loops and recursion
+
+Some mutants make a handler loop or recurse forever. The engine had no limit inside a
+handler, so such a schedule never ended, and a loop that grew a collection used memory
+without bound: screening the first corpus on every core ran a machine out of memory. A
+`while` loop that runs 100,000 times in one handler now stops the schedule with an error
+naming the loop, and so do calls nested 1,000 deep, naming the function. Checks and their
+workers run on 64 MB stacks, so the depth limit trips before the stack overflows, even
+in a debug build.
+
 ## Skewed choices, and why not cycle detection
 
 Snap Pea's `auto` finds the failure detector's liveness bug without a cycle. A timer that

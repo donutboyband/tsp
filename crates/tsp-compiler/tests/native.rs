@@ -200,3 +200,51 @@ fn pos_finds_the_raft_bug() {
     };
     assert_eq!((a.schedules, &b.message), (c.schedules, &d.message));
 }
+
+/// A handler that loops or recurses forever stops with an error instead of hanging the
+/// checker or using up memory.
+#[test]
+fn endless_loops_and_recursion_stop() {
+    let src = |body: &str| {
+        format!(
+            r#"import {{ events, machine, test }} from "tsp";
+export const E = events<{{ Go: void }}>();
+function up(n: number): number {{
+  return up(n + 1);
+}}
+export const M = machine(E)({{
+  vars: {{ flag: false }},
+  initial: "Init",
+  states: {{
+    Init: {{
+      entry: (ctx) => {{
+        {body}
+      }},
+    }},
+  }},
+}});
+export const tcLoop = test({{ main: M, machines: [M] }});
+"#
+        )
+    };
+    let looping = src("let i = 0; while (i >= 0) { ctx.update({ flag: i > 5 }); i = i + 1; }");
+    let r = run(&looping, None, Engine::Native, 1, 1);
+    let Status::Bug(b) = &r.status else {
+        panic!("expected the loop to stop, got {r:?}")
+    };
+    assert!(
+        b.message.contains("while loop ran 100000 times"),
+        "{}",
+        b.message
+    );
+    let recursing = src(r#"ctx.assert(up(0) > 0, "never");"#);
+    let r = run(&recursing, None, Engine::Native, 1, 4);
+    let Status::Bug(b) = &r.status else {
+        panic!("expected the recursion to stop, got {r:?}")
+    };
+    assert!(
+        b.message.contains("calls nested 1000 deep"),
+        "{}",
+        b.message
+    );
+}

@@ -34,7 +34,7 @@ impl Rng {
     }
 
     /// A number below `n` (n > 0).
-    fn below(&mut self, n: usize) -> usize {
+    pub(super) fn below(&mut self, n: usize) -> usize {
         ((self.next() >> 11) % n as u64) as usize
     }
 }
@@ -185,6 +185,17 @@ impl Pct {
     }
 }
 
+/// How a schedule skews its random choices (`$` and `choose`): toward their low or high
+/// values, so some schedules are full of faults and others free of them.
+#[derive(Debug, Clone, Copy)]
+pub struct Skew {
+    pub high: bool,
+    /// A skewed bool takes the unlikely value once in `odds`.
+    pub odds: usize,
+    /// A skewed int is the even draw raised to this power (or mirrored for high).
+    pub power: i32,
+}
+
 /// POS (partial order sampling): every machine's next action has a random priority and
 /// the highest enabled one runs. After it runs, it and the actions that race with it
 /// (other actions on the same machine's queue) draw new priorities; the rest keep
@@ -261,10 +272,15 @@ pub struct Runtime<'c> {
     /// Spare frames, to run handlers and functions without allocating.
     frames: Vec<Vec<Value>>,
     /// Skews every random choice toward its low (`false`) or high (`true`) values.
-    skew: Option<bool>,
+    skew: Option<Skew>,
     /// Cached calls to pure module functions.
     pub(super) memo: super::memo::Memo,
+    /// Bodies running, one inside another (a handler, then the functions it calls).
+    depth: u32,
 }
+
+/// Bodies running one inside another before the engine stops the recursion.
+const MAX_DEPTH: u32 = 1_000;
 
 impl<'c> Runtime<'c> {
     pub fn new(code: &'c Code, seed: u64, trace: bool) -> Runtime<'c> {
@@ -284,6 +300,7 @@ impl<'c> Runtime<'c> {
             dirty: Vec::new(),
             skew: None,
             memo: Default::default(),
+            depth: 0,
         }
     }
 
@@ -293,32 +310,33 @@ impl<'c> Runtime<'c> {
     /// values of every `choose(n)` and `true` for `$`, or the reverse. Every value stays
     /// possible, but a schedule can be full of injected faults or free of them, and a
     /// timer can go a long time without firing.
-    pub fn with_skew(mut self, high: bool) -> Self {
-        self.skew = Some(high);
+    pub fn with_skew(mut self, skew: Skew) -> Self {
+        self.skew = Some(skew);
         self
     }
 
-    /// A random bool, skewed 7:1 if the schedule is.
+    /// A random bool, skewed if the schedule is: a low skew makes it `false` once in
+    /// `odds`, a high one `true` once in `odds`.
     pub(super) fn choose_bool(&mut self) -> bool {
         match self.skew {
             None => self.rng.below(2) == 1,
-            Some(false) => self.rng.below(8) != 0,
-            Some(true) => self.rng.below(8) == 0,
+            Some(s) if s.high => self.rng.below(s.odds) == 0,
+            Some(s) => self.rng.below(s.odds) != 0,
         }
     }
 
-    /// A random number below `n`, skewed (to the fourth power: half of the draws land in
-    /// the lowest or highest 6%) if the schedule is.
+    /// A random number below `n`, skewed if the schedule is (to the fourth power, half
+    /// of the draws land in the lowest or highest 6%).
     fn choose_below(&mut self, n: usize) -> usize {
         let even = self.rng.below(n);
-        let Some(high) = self.skew.filter(|_| n >= 2) else {
+        let Some(s) = self.skew.filter(|_| n >= 2) else {
             return even;
         };
         let u = (even as f64 + 0.5) / n as f64;
-        let v = if high {
-            1.0 - (1.0 - u).powi(4)
+        let v = if s.high {
+            1.0 - (1.0 - u).powi(s.power)
         } else {
-            u.powi(4)
+            u.powi(s.power)
         };
         ((v * n as f64) as usize).min(n - 1)
     }
@@ -547,7 +565,18 @@ impl<'c> Runtime<'c> {
             .0
             .as_ref()
             .expect("bodies are compiled with the code");
-        run(self, a, frame)
+        // Unbounded recursion would overflow the worker's stack and abort the process.
+        if self.depth >= MAX_DEPTH {
+            return Err(self.error(
+                a,
+                Some(body.span),
+                format!("calls nested {MAX_DEPTH} deep; the recursion likely never ends"),
+            ));
+        }
+        self.depth += 1;
+        let flow = run(self, a, frame);
+        self.depth -= 1;
+        flow
     }
 
     /// `choose(v)`: a number below `v`, or an element of the collection `v`.

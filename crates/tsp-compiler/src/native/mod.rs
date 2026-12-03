@@ -44,13 +44,33 @@ pub struct Plan {
     length: usize,
 }
 
-/// PCT depths: priority change points per schedule. `auto` cycles through a random
-/// schedule, PCT at each of these depths and a POS schedule, and skews every schedule's
-/// random choices (low for one round of the cycle, high for the next).
+/// PCT depths (priority change points per schedule) in `auto`'s cycle.
 pub const PCT_DEPTHS: [usize; 2] = [10, 20];
 
-/// Schedules in one round of `auto`'s cycle.
+/// Schedules in one round of `auto`'s cycle: a random schedule, PCT at each of
+/// [`PCT_DEPTHS`], then POS.
 const AUTO_CYCLE: usize = PCT_DEPTHS.len() + 2;
+
+/// `auto`'s skew: a skewed bool takes its unlikely value once in 8, and a skewed
+/// `choose(n)` is the even draw to the fourth power.
+const AUTO_SKEW_ODDS: usize = 8;
+const AUTO_SKEW_POWER: i32 = 4;
+
+/// What kind of schedule to run.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Kind {
+    Random,
+    /// PCT with this many priority change points.
+    Pct(usize),
+    Pos,
+}
+
+/// One schedule's settings.
+#[derive(Debug, Clone, Copy)]
+pub struct Settings {
+    pub kind: Kind,
+    pub skew: Option<run::Skew>,
+}
 
 impl Plan {
     pub fn new(code: &code::Code, test: &code::Test, opts: &CheckOptions) -> Plan {
@@ -83,27 +103,33 @@ impl Plan {
         plan
     }
 
-    /// The PCT depth of schedule `i`, or `None` for a random schedule.
-    pub fn depth(&self, i: usize) -> Option<usize> {
-        match self.strategy {
-            Strategy::Random => None,
-            Strategy::Pct => Some(PCT_DEPTH),
-            Strategy::Pos => None,
-            Strategy::Auto => match i % AUTO_CYCLE {
-                0 => None,
-                k if k <= PCT_DEPTHS.len() => Some(PCT_DEPTHS[k - 1]),
-                _ => None,
-            },
-        }
-    }
-
-    /// Whether schedule `i` is a POS schedule (when it isn't PCT).
-    fn pos(&self, i: usize) -> bool {
-        match self.strategy {
-            Strategy::Pos => true,
-            Strategy::Auto => i % AUTO_CYCLE == AUTO_CYCLE - 1,
-            _ => false,
-        }
+    /// How schedule `i` runs.
+    ///
+    /// `auto` cycles through a random schedule, PCT at each of [`PCT_DEPTHS`], and POS,
+    /// and skews every schedule's random choices, low for one round of the cycle and high
+    /// for the next. Drawing the kind, depth or skew strength per schedule instead was
+    /// tried on `search_bench` and was no better (see `bench/NATIVE.md`). The settings
+    /// depend only on the index, so the result is the same with any number of workers.
+    pub fn settings(&self, i: usize) -> Settings {
+        let (kind, skew) = match self.strategy {
+            Strategy::Random => (Kind::Random, None),
+            Strategy::Pct => (Kind::Pct(PCT_DEPTH), None),
+            Strategy::Pos => (Kind::Pos, None),
+            Strategy::Auto => {
+                let kind = match i % AUTO_CYCLE {
+                    0 => Kind::Random,
+                    k if k <= PCT_DEPTHS.len() => Kind::Pct(PCT_DEPTHS[k - 1]),
+                    _ => Kind::Pos,
+                };
+                let skew = run::Skew {
+                    high: (i / AUTO_CYCLE) % 2 == 1,
+                    odds: AUTO_SKEW_ODDS,
+                    power: AUTO_SKEW_POWER,
+                };
+                (kind, Some(skew))
+            }
+        };
+        Settings { kind, skew }
     }
 
     /// Runs schedule `i`, recording its trace if `trace`.
@@ -115,30 +141,28 @@ impl Plan {
         i: usize,
         trace: bool,
     ) -> run::Runtime<'c> {
-        self.run_with(code, test, seed, i, self.depth(i), trace)
+        self.run_settings(code, test, seed, i, self.settings(i), trace)
     }
 
-    /// Runs schedule `i` with PCT at `depth`, or at random for `None`.
-    pub fn run_with<'c>(
+    /// Runs schedule `i` with `settings`.
+    pub fn run_settings<'c>(
         &self,
         code: &'c code::Code,
         test: &code::Test,
         seed: u32,
         i: usize,
-        depth: Option<usize>,
+        settings: Settings,
         trace: bool,
     ) -> run::Runtime<'c> {
         let mut rt = run::Runtime::new(code, schedule_seed(seed, i), trace);
-        if self.strategy == Strategy::Auto {
-            // Half the schedules lean low, half high, alternating with the depth cycle.
-            let high = (i / AUTO_CYCLE) % 2 == 1;
-            rt = rt.with_skew(high);
+        if let Some(skew) = settings.skew {
+            rt = rt.with_skew(skew);
         }
-        let (mut rt, lim) = match depth {
-            Some(d) => (rt.with_pct(d, self.length), self.unfair),
+        let (mut rt, lim) = match settings.kind {
+            Kind::Pct(d) => (rt.with_pct(d, self.length), self.unfair),
             // POS can starve a machine whose action races with nothing: unfair.
-            None if self.pos(i) => (rt.with_pos(), self.unfair),
-            None => (rt, self.fair),
+            Kind::Pos => (rt.with_pos(), self.unfair),
+            Kind::Random => (rt, self.fair),
         };
         rt.run(test, lim);
         rt
@@ -176,7 +200,25 @@ fn error(test: Option<String>, code: &'static str, msg: String, start: Instant) 
     }
 }
 
+/// Stack for each thread that runs schedules. Handlers and functions run as nested
+/// closures, so deep model recursion needs far more than a thread's default 2 MB,
+/// above all in a debug build, before the engine's depth limit stops it. Only the
+/// pages it uses become resident.
+const STACK: usize = 64 << 20;
+
+/// Checks one test, on a thread with a [`STACK`]-sized stack.
 pub fn check(lowered: &Lowered, opts: &CheckOptions) -> CheckReport {
+    std::thread::scope(|s| {
+        std::thread::Builder::new()
+            .stack_size(STACK)
+            .spawn_scoped(s, || check_here(lowered, opts))
+            .expect("spawn the checking thread")
+            .join()
+            .unwrap_or_else(|e| std::panic::resume_unwind(e))
+    })
+}
+
+fn check_here(lowered: &Lowered, opts: &CheckOptions) -> CheckReport {
     let start = Instant::now();
     let names: Vec<&str> = lowered
         .program
@@ -221,20 +263,23 @@ pub fn check(lowered: &Lowered, opts: &CheckOptions) -> CheckReport {
     let workers = opts.workers.max(1);
     std::thread::scope(|s| {
         for _ in 0..workers {
-            s.spawn(|| {
-                let code = code::resolve(&lowered.program).expect("resolved once already");
-                let test = &code.tests[ti];
-                loop {
-                    let i = next.fetch_add(1, Ordering::Relaxed);
-                    if i >= total || i >= first_bug.load(Ordering::Relaxed) {
-                        break;
+            let worker = std::thread::Builder::new().stack_size(STACK);
+            worker
+                .spawn_scoped(s, || {
+                    let code = code::resolve(&lowered.program).expect("resolved once already");
+                    let test = &code.tests[ti];
+                    loop {
+                        let i = next.fetch_add(1, Ordering::Relaxed);
+                        if i >= total || i >= first_bug.load(Ordering::Relaxed) {
+                            break;
+                        }
+                        let rt = plan.run(&code, test, opts.seed, i, false);
+                        if rt.bug.is_some() {
+                            first_bug.fetch_min(i, Ordering::Relaxed);
+                        }
                     }
-                    let rt = plan.run(&code, test, opts.seed, i, false);
-                    if rt.bug.is_some() {
-                        first_bug.fetch_min(i, Ordering::Relaxed);
-                    }
-                }
-            });
+                })
+                .expect("spawn a checking worker");
         }
     });
     let found = first_bug.load(Ordering::Relaxed);

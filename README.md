@@ -55,8 +55,9 @@ cargo build --release
   strategies are `random`, `pct`, `pos` and `auto`. `auto` takes turns between a random
   schedule, PCT at depths 10 and 20, and POS, and skews each schedule's `$` and `choose` toward low or
   high values, as Snap Pea's portfolio does. It reproduces every tutorial result
-  (`TSP_TEST_ENGINE=native cargo test --test tutorials`), Raft's bug included. Snap Pea
-  stays the default and the reference.
+  (`TSP_TEST_ENGINE=native cargo test --test tutorials`), Raft's bug included. A `while`
+  loop that runs 100,000 times in one handler, or calls nested 1,000 deep, stop the
+  schedule with an error instead of hanging. Snap Pea stays the default and the reference.
 - Human output shows the first 40 and last 60 steps of a long trace (a liveness bug can run
   to the step bound); `--json` always has the full trace.
 

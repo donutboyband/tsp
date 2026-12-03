@@ -1,0 +1,109 @@
+{
+  "note": "Injected bugs for search_bench; regenerate with `make-corpus` after editing a tutorial.",
+  "mutants": [
+    {
+      "model": "espressoMachine.ts",
+      "test": "tcCrazyUserUsingCoffeeMachine",
+      "offset": 9926,
+      "from": "ctx.send(coffeeMakerCP, \"eSteamerButtonOff\");",
+      "to": "",
+      "line": 291
+    },
+    {
+      "model": "espressoMachine.ts",
+      "test": "tcCrazyUserUsingCoffeeMachine",
+      "offset": 9987,
+      "from": " === ",
+      "to": " !== ",
+      "line": 292
+    },
+    {
+      "model": "raft.ts",
+      "test": "oneClientThreeServersReliable",
+      "offset": 8056,
+      "from": "ctx.send(s, \"eClientGetRequest\", { transId: ctx.vars.tId, client: ctx.self, key: cmd.key, sender: ctx.self });",
+      "to": "",
+      "line": 244
+    },
+    {
+      "model": "raft.ts",
+      "test": "oneClientThreeServersReliable",
+      "offset": 14570,
+      "from": "false",
+      "to": "true",
+      "line": 435
+    },
+    {
+      "model": "raft.ts",
+      "test": "oneClientThreeServersReliable",
+      "offset": 15040,
+      "from": "true",
+      "to": "false",
+      "line": 444
+    },
+    {
+      "model": "raft.ts",
+      "test": "oneClientThreeServersReliable",
+      "offset": 15174,
+      "from": "false",
+      "to": "true",
+      "line": 446
+    },
+    {
+      "model": "raft.ts",
+      "test": "oneClientThreeServersReliable",
+      "offset": 17586,
+      "from": " + 1",
+      "to": " + 2",
+      "line": 511
+    },
+    {
+      "model": "raft.ts",
+      "test": "oneClientThreeServersReliable",
+      "offset": 18182,
+      "from": " + 1",
+      "to": " + 2",
+      "line": 532
+    },
+    {
+      "model": "raft.ts",
+      "test": "oneClientThreeServersReliable",
+      "offset": 19348,
+      "from": "false",
+      "to": "true",
+      "line": 567
+    },
+    {
+      "model": "raft.ts",
+      "test": "oneClientThreeServersReliable",
+      "offset": 21465,
+      "from": "false",
+      "to": "true",
+      "line": 622
+    },
+    {
+      "model": "raft.ts",
+      "test": "oneClientThreeServersReliable",
+      "offset": 28027,
+      "from": "false",
+      "to": "true",
+      "line": 810
+    },
+    {
+      "model": "raft.ts",
+      "test": "oneClientThreeServersReliable",
+      "offset": 28372,
+      "from": "ctx.send(ctx.vars.viewServer!, \"eViewChangedLeader\", { server: ctx.self });",
+      "to": "",
+      "line": 824
+    },
+    {
+      "model": "raft.ts",
+      "test": "oneClientThreeServersReliable",
+      "offset": 34350,
+      "from": " - 1",
+      "to": "",
+      "line": 976
+    }
+  ]
+}

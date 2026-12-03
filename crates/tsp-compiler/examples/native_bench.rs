@@ -25,7 +25,7 @@ use snappea::checker::strategy::StrategyKind;
 use snappea::sema::Analysis;
 use tsp_compiler::check::{compile_p, CheckOptions, Strategy};
 use tsp_compiler::lower::{lower, Lowered};
-use tsp_compiler::native::{code, Plan};
+use tsp_compiler::native::{code, Kind, Plan};
 
 struct Args {
     seeds: u32,
@@ -160,11 +160,14 @@ fn native_with(
     let mut bug = None;
     let mut schedules = 0;
     for i in 0..iterations {
-        let depth = match depths {
-            Some(ds) => Some(ds[i % ds.len()]).filter(|&d| d > 0),
-            None => plan.depth(i),
-        };
-        let rt = plan.run_with(c, tc, seed, i, depth, false);
+        let mut settings = plan.settings(i);
+        if let Some(ds) = depths {
+            settings.kind = match ds[i % ds.len()] {
+                0 => Kind::Random,
+                d => Kind::Pct(d),
+            };
+        }
+        let rt = plan.run_settings(c, tc, seed, i, settings, false);
         steps += rt.steps;
         schedules += 1;
         if rt.bug.is_some() {

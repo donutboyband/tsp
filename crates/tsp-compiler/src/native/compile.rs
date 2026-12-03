@@ -18,6 +18,11 @@ use crate::diag::TsSpan;
 use crate::ir::BinOp;
 
 type Sp = Option<TsSpan>;
+
+/// Iterations of one `while` loop, in one run of it, before the engine stops it as
+/// endless. A loop that never ends would hang the checker, and one that grows a
+/// collection each time around would use up memory.
+const MAX_ITERATIONS: u32 = 100_000;
 type Frame = Vec<Value>;
 
 /// Compiled code producing an `O`.
@@ -989,7 +994,19 @@ fn stmt(s: &S) -> St {
         K::While(c, b) => {
             let (c, b) = (cond(c, sp), block(b));
             st(move |rt, a, f| {
+                let mut n: u32 = 0;
                 while c(rt, a, f)? {
+                    n += 1;
+                    if n > MAX_ITERATIONS {
+                        return Err(rt.error(
+                            a,
+                            sp,
+                            format!(
+                                "a while loop ran {MAX_ITERATIONS} times in one handler; \
+                                 it likely never ends"
+                            ),
+                        ));
+                    }
                     match b(rt, a, f)? {
                         Flow::Break => break,
                         Flow::Next | Flow::Continue => {}
