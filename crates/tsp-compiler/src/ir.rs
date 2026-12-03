@@ -81,6 +81,9 @@ pub struct State {
     pub span: TsSpan,
     pub hot: bool,
     pub cold: bool,
+    /// A machine state that is a blocking wait (P's `receive`): a run that ends with a
+    /// machine here is a deadlock.
+    pub waiting: bool,
     pub entry: Option<Handler>,
     pub exit: Option<Handler>,
     /// Event handlers: event name, handler.

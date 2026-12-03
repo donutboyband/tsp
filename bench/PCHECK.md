@@ -48,7 +48,7 @@ Medians over the seeds that found the bug.
 | Test | `p check` random | TSP `auto` | TSP random |
 |---|---|---|---|
 | 2PC tcMultipleClientsNoFailure (assertion) | 3/3, 272 schedules, 3.1 s | 3/3, 9 schedules, 1 ms | 3/3, 380 schedules, 13 ms |
-| 2PC tcMultipleClientsWithFailure | 3/3, 5 schedules, 0.14 s: a **deadlock**, not the liveness bug (see below) | 3/3, 6 schedules, 21 ms: the `Progress` liveness bug | 0/3 in 10,000 |
+| 2PC tcMultipleClientsWithFailure | 3/3 deadlock, 5 schedules, 0.14 s | 3/3, 6 schedules, 20 ms (1 deadlock, 2 `Progress` liveness) | 3/3 deadlock, 6 schedules, under 1 ms |
 | FailureDetector (liveness) | 0/3 in 10,000 (47 s each) | 3/3, 6 schedules, 20 ms | 0/3 in 10,000 |
 | Raft oneClientThreeServersUnreliable | 0/3 in 300 s (about 9,300 schedules) | 3/3, 2,224 schedules, 0.54 s | 0/3 in 10,000 |
 | Raft oneClientFiveServersUnreliable | 0/3 in 300 s (about 3,700) | 3/3, 695 schedules, 0.34 s | 0/3 in 10,000 |
@@ -60,18 +60,14 @@ Caveats:
   strategies, which may find the Raft and failure-detector bugs; they weren't run. The
   fair comparison of search is TSP random against `p check` random, and the speed
   comparison is the table above.
-- On 2PC tcMultipleClientsWithFailure the two checkers report different bugs. `p check`
-  (P 3.1.0) reports a deadlock: a participant has been shut down, a client's read
-  request is forwarded to it and dropped, and the client waits in P's blocking `receive`
-  forever with nothing else enabled. P reports a machine blocked in `receive` with no
-  other machine able to run as a deadlock. The TSP port models `receive` as a state that
-  waits for the reply, and a machine idle in a state at the end of a run isn't a bug in P
-  either, so TSP doesn't report it, and the `Progress` spec only tracks writes. TSP random
-  does reach the same stuck read: with a spec that a read is eventually answered added to
-  the test, it reports a liveness bug in 6–9 schedules (seeds 1–3). The bug TSP `auto`
-  reports is the one upstream's tutorial documents, `Progress` hot in `WaitForResponses`,
-  reached when the timer's `choose(10)` never comes up 0 (skewed choices make that
-  likely; uniform random choices almost never do).
+- On 2PC tcMultipleClientsWithFailure, P 3.1 reports a deadlock: a participant has been
+  shut down, a client's read request is forwarded to it and dropped, and the client waits
+  in P's blocking `receive` with nothing else able to run. TSP reports the same deadlock
+  for a machine left in a `waiting` state, which the port uses for that `receive`. Before
+  TSP had `waiting` states it couldn't report this, and TSP random found nothing on this
+  test in 10,000 schedules. TSP `auto` also finds upstream's documented bug, `Progress`
+  hot in `WaitForResponses`, reached when the timer's `choose(10)` never comes up 0
+  (skewed choices make that likely).
 
 ## Reproducing
 

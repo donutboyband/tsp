@@ -93,7 +93,7 @@ One report object for a single test, or an array of them for several. Schema ver
   "schedules": 1000,                // schedules run (for a bug: up to and including it)
   "durationMs": 2,
   "bug": {                          // only when status is "bug"
-    "kind": "assertion" | "unhandled-event" | "liveness" | "error",
+    "kind": "assertion" | "unhandled-event" | "deadlock" | "liveness" | "error",
     "message": "...",
     "machine": "Client",            // the machine or spec type
     "state": "ConfirmTransaction",
@@ -128,7 +128,8 @@ With several tests, the worst result wins (3 > 2 > 1 > 0).
 ## `tsp lower`
 
 Prints the model as P source (or writes it to `-o out.p`). For reading, or for use with
-P's own tools; `tsp check` doesn't need it. Exits 2 with diagnostics if the model doesn't
+P's own tools; `tsp check` doesn't need it. A `waiting` state prints as an ordinary
+state: P expresses the same wait with `receive` inside a handler. Exits 2 with diagnostics if the model doesn't
 lower.
 
 ## `tsp list-tests`

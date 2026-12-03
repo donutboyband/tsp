@@ -1,0 +1,4 @@
+invalid/waiting_spec.ts:9:21: error[tsp/states]: unknown state option `waiting`
+9 |   states: { Idle: { waiting: true, ignore: ["Ping"] } },
+  |                     ^^^^^^^^^^^^^
+  help: a spec state takes `entry`, `exit`, `on`, `ignore`, `hot` and `cold`

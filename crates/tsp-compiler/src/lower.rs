@@ -177,6 +177,8 @@ struct StateDecl<'a> {
     defer: Vec<(String, TsSpan)>,
     hot: bool,
     cold: bool,
+    /// A machine state that is a blocking wait (P's `receive`).
+    waiting: bool,
 }
 
 struct MachineDecl<'a> {
@@ -1668,6 +1670,14 @@ impl<'a> Module<'a> {
                             format!("`{k}` must be true or false"),
                         )),
                     },
+                    "waiting" if !md.is_spec => match strip_parens(&sp.value) {
+                        Expression::BooleanLiteral(b) => sd.waiting = b.value,
+                        _ => self.err(Diagnostic::error(
+                            "tsp/states",
+                            sp.value.span(),
+                            format!("`{k}` must be true or false"),
+                        )),
+                    },
                     _ => self.err(
                         Diagnostic::error(
                             "tsp/states",
@@ -1677,7 +1687,7 @@ impl<'a> Module<'a> {
                         .help(if md.is_spec {
                             "a spec state takes `entry`, `exit`, `on`, `ignore`, `hot` and `cold`"
                         } else {
-                            "a state takes `entry`, `exit`, `on`, `ignore` and `defer`"
+                            "a state takes `entry`, `exit`, `on`, `ignore`, `defer` and `waiting`"
                         }),
                     ),
                 }
@@ -2294,6 +2304,7 @@ impl<'a> Module<'a> {
                             span: s.span,
                             hot: s.hot,
                             cold: s.cold,
+                            waiting: s.waiting,
                             entry: s.entry.as_ref().and_then(|(sp, _)| {
                                 handler(*sp, body_of(&m.name, &s.name, "entry".into()))
                             }),

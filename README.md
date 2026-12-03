@@ -134,7 +134,7 @@ them:
 | Tutorial | Upstream result | TSP port |
 |---|---|---|
 | ClientServer | With the `>= 10` fix and upstream's "Hint 3", all three tests pass. Upstream's injected bug (`> 10`, "hint: bug") fails tcAbstractServer: "Bank must accept the withdraw request". Without Hint 3, tcSingleClient reports a liveness bug in `PendingReqs`. | Same three results. |
-| TwoPhaseCommit | tcSingleClientNoFailure passes. tcMultipleClientsNoFailure fails: "Record read is not same as what was written". tcMultipleClientsWithFailure: Progress liveness bug in `WaitForResponses`. | Same. |
+| TwoPhaseCommit | tcSingleClientNoFailure passes. tcMultipleClientsNoFailure fails: "Record read is not same as what was written". tcMultipleClientsWithFailure: Progress liveness bug in `WaitForResponses`; P 3.1 reports a deadlock first (a client blocked in `receive` on a read sent to a failed participant). | Both: the deadlock, through the client's `waiting` state, and the liveness bug. |
 | EspressoMachine | tcSaneUser and tcCrazyUser pass. Injecting "espresso button skips grinding" makes the spec fail in `Ready` on `eInCoffeeBrewingState`. | Same, with the same injected fault. |
 | FailureDetector | Liveness bug in `NodesShutDownButNotDetected`. | Same. |
 | Raft | The five `*Reliable` tests pass. The three `*Unreliable` tests (leader crashes, spurious election timeouts) fail SafetyLeaderCompleteness: an entry "was committed before but not in the new leader's log", after about 2,000 to 4,000 schedules. | Same, after a similar number of schedules. The test checks the reliable ones with 1,000 schedules each. |

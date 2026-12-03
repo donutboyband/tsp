@@ -1,7 +1,7 @@
 // Port of the P tutorial "3_EspressoMachine" (https://github.com/p-org/P, Tutorial/3_EspressoMachine).
 // Copyright (c) 2015 P Developers, MIT License (see LICENSE-P.txt). Changes from upstream:
-// - Each blocking `receive` is a state that waits for the events it names and defers the
-//   others, which is what `receive` does.
+// - Each blocking `receive` is a `waiting` state that handles the events it names and
+//   defers the others, which is what `receive` does.
 // - PerformOperationOnCoffeeMaker is a ctx helper shared by both users.
 // - Events whose payload was a bare value carry an object.
 // Upstream's results, which `tests/tutorials.rs` checks: tcSaneUserUsingCoffeeMachine and
@@ -99,6 +99,7 @@ export const CoffeeMakerControlPanel = machine(E)({
         ctx.update({ coffeeMaker: ctx.new(EspressoCoffeeMaker, { controller: ctx.self }) });
       },
       // WaitForUser: upstream's `receive`
+      waiting: true,
       on: {
         eCoffeeMachineUser: (ctx, e) => {
           ctx.update({ currentUser: e.user });
@@ -320,6 +321,7 @@ export const SaneUser = machine(E)({
     },
     // upstream's WaitForCoffeeMakerToBeReady: `receive`
     WaitForCoffeeMakerToBeReady: {
+      waiting: true,
       on: {
         eCoffeeMakerReady: (ctx) => {
           performOperationOnCoffeeMaker(ctx, ctx.vars.coffeeMakerPanel!, "CM_PressEspressoButton");
@@ -331,6 +333,7 @@ export const SaneUser = machine(E)({
     },
     // the `receive` after pressing the espresso button
     WaitForEspresso: {
+      waiting: true,
       on: {
         eEspressoCompleted: (ctx) => {
           ctx.update({ cups: ctx.vars.cups - 1 });

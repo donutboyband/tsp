@@ -100,7 +100,23 @@ fn two_phase_commit() {
         "{}",
         b.message
     );
+    // With failures, P 3.1 reports a deadlock: a read sent to a participant that was shut
+    // down is never answered, and the client waits in its `receive` forever.
     let b = bug("twoPhaseCommit.ts", &src, "tcMultipleClientsWithFailure");
+    assert_eq!(b.kind, "deadlock");
+    assert_eq!(b.machine.as_deref(), Some("Client"));
+    assert_eq!(b.state.as_deref(), Some("ConfirmTransaction"));
+    // Upstream's documented result, without the deadlock check: the Progress liveness bug.
+    let no_wait = inject(
+        &src,
+        "    ConfirmTransaction: {\n      waiting: true,\n",
+        "    ConfirmTransaction: {\n",
+    );
+    let b = bug(
+        "twoPhaseCommit.ts",
+        &no_wait,
+        "tcMultipleClientsWithFailure",
+    );
     assert_eq!(b.kind, "liveness");
     assert_eq!(b.machine.as_deref(), Some("Progress"));
     assert_eq!(b.state.as_deref(), Some("WaitForResponses"));

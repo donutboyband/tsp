@@ -476,8 +476,8 @@ impl<'c> Runtime<'c> {
         a: Actor,
         span: Option<TsSpan>,
     ) -> Stop {
-        // A module function has no machine: report the one whose step called it, as Snap
-        // Pea does.
+        // A module function has no machine: report the one whose step called it, as P
+        // does.
         let a = match a {
             Actor::Pure => self.stepping,
             a => a,
@@ -1215,6 +1215,29 @@ impl<'c> Runtime<'c> {
         self.code.machines[mo.decl as usize].states[mo.state as usize].hot
     }
 
+    /// A live machine left in a `waiting` state when nothing can run, if there is one.
+    fn waiting_machine(&self) -> Option<usize> {
+        self.machines.iter().position(|x| {
+            x.born
+                && !x.halted
+                && x.start.is_none()
+                && self.code.machines[x.decl as usize].states[x.state as usize].waiting
+        })
+    }
+
+    /// No machine can run and machine `m` is still in a blocking wait, as P reports a
+    /// machine blocked in `receive`.
+    fn deadlock(&mut self, m: usize) -> Stop {
+        let a = Actor::Machine(m);
+        let (d, s) = self.state_of(a).expect("a machine has a state");
+        let span = Some(self.code.machines[d as usize].states[s as usize].span);
+        let name = self.actor_name(a).unwrap_or_default();
+        let msg = format!(
+            "Deadlock detected. {name} is waiting to receive an event, but no other machine can run."
+        );
+        self.fail("deadlock", msg, a, span)
+    }
+
     fn liveness(&mut self, i: usize, at_end: bool) -> Stop {
         let a = Actor::Monitor(i);
         let (d, s) = self.state_of(a).expect("a monitor has a state");
@@ -1263,6 +1286,9 @@ impl<'c> Runtime<'c> {
             enabled.extend((0..self.machines.len()).filter(|&m| self.can_run[m]));
             if enabled.is_empty() {
                 self.enabled = enabled;
+                if let Some(m) = self.waiting_machine() {
+                    return Err(self.deadlock(m));
+                }
                 if let Some(i) = (0..self.monitors.len()).find(|&i| self.hot(i)) {
                     return Err(self.liveness(i, true));
                 }

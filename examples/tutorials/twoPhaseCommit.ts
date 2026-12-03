@@ -2,7 +2,7 @@
 // with Tutorial/Common/Timer and Tutorial/Common/FailureInjector).
 // Copyright (c) 2015 P Developers, MIT License (see LICENSE-P.txt). Changes from upstream:
 // - Events whose payload was a bare int (eCommitTrans, eAbortTrans, ...) carry an object.
-// - The client's blocking `receive` is a state that waits for the read response.
+// - The client's blocking `receive` is a `waiting` state for the read response.
 // - Coordinator functions (DoGlobalCommit, DoGlobalAbort, BroadcastToAllParticipants) are ctx
 //   helpers. P's `event`/`any` broadcast becomes one broadcast per event. The shared test
 //   setup is a named handler.
@@ -427,6 +427,7 @@ export const Client = machine(E)({
     },
     // Upstream's `receive`: wait for the read of the key just written.
     ConfirmTransaction: {
+      waiting: true,
       on: {
         eReadTransResp: (ctx, readResp) => {
           ctx.assert(

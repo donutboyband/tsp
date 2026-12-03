@@ -126,6 +126,8 @@ pub struct State {
     pub span: TsSpan,
     pub hot: bool,
     pub cold: bool,
+    /// A blocking wait: ending a run here is a deadlock.
+    pub waiting: bool,
     pub entry: Option<Body>,
     pub exit: Option<Body>,
     /// By event index.
@@ -592,6 +594,7 @@ impl<'p> Resolver<'p> {
                 span: m.initial_span,
                 hot: false,
                 cold: false,
+                waiting: false,
                 entry: Some(handler_body(init)?),
                 exit: None,
                 on: (0..nev).map(|_| None).collect(),
@@ -613,6 +616,7 @@ impl<'p> Resolver<'p> {
                 span: s.span,
                 hot: s.hot,
                 cold: s.cold,
+                waiting: s.waiting,
                 entry: s.entry.as_ref().map(handler_body).transpose()?,
                 exit: s.exit.as_ref().map(handler_body).transpose()?,
                 on,

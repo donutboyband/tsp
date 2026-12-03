@@ -125,6 +125,11 @@ export interface StateDef<M extends EventMap, V, S extends string> {
   ignore?: ReadonlyArray<EventName<M>>;
   /** Events left in the inbox until a later state handles them. */
   defer?: ReadonlyArray<EventName<M>>;
+  /**
+   * A blocking wait for a reply (P's `receive`): if the run ends with the machine still
+   * here, because no machine can run, the checker reports a deadlock.
+   */
+  waiting?: boolean;
 }
 
 export interface SpecStateDef<M extends EventMap, V, S extends string> {

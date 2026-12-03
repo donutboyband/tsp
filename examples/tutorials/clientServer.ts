@@ -155,6 +155,7 @@ export const BankServer = machine(E)({
     },
     // Upstream's blocking `receive`: other requests wait until the balance arrives.
     ReadingBalance: {
+      waiting: true,
       defer: ["eWithDrawReq"],
       on: {
         eReadQueryResp: (ctx, resp) => {

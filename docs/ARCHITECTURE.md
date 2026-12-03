@@ -74,7 +74,7 @@ entry or dequeueable event) by the schedule's strategy. Nondeterministic choices
 (`chooseBool`, `choose`) draw from the schedule's RNG (SplitMix64), skewed in `auto`.
 
 Bugs: a failed `assert` (`assertion`), an event with no handler (`unhandled-event`), a
-spec hot at the end of the schedule or hot for more than half the fair step bound
+run that ends with a machine in a `waiting` state (`deadlock`, checked first), a spec hot at the end of the schedule or hot for more than half the fair step bound
 (`liveness`), and runtime errors such as a missing map key, an index out of range, or a
 step over the work bound (`error`). Work is counted per step (`MAX_WORK = 1_000_000`
 loop iterations, calls, transitions and sends); call depth is capped at 1,000.

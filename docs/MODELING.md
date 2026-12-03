@@ -35,7 +35,7 @@ not proof: "no bugs in 10,000 schedules" is strong evidence, not a guarantee.
 |---|---|---|
 | `const E = events<{ Pay: {...}; Done: void }>()` | `event` declarations | One event map per model; every send and handler is typed against it. |
 | `machine(E)({ vars, initial, states })` | `machine` | `vars` gives initial values (and the types). |
-| `states: { S: { entry, exit, on, ignore, defer } }` | `state S { entry; exit; on e do; ignore; defer }` | `on` maps event names to `(ctx, payload) => void`. |
+| `states: { S: { entry, exit, on, ignore, defer, waiting } }` | `state S { entry; exit; on e do; ignore; defer }` | `on` maps event names to `(ctx, payload) => void`. `waiting: true` marks a blocking wait (P's `receive`). |
 | `spec(E)({ observes, vars, initial, states })` | `spec ... observes` | States may be `hot: true` (must leave) or `cold: true`. |
 | `export const tcX = test({ main, machines, assert })` | `test tcX [main=...]: assert ... in (union ...)` | The export name is the test name. `machines` lists every machine the test can create. |
 
@@ -65,6 +65,12 @@ take effect in order, and other machines can run between them: that's where race
 from. An event that arrives in a state with no handler for it, and that the state doesn't
 `ignore` or `defer`, is an **unhandled-event** bug. `defer` leaves it in the inbox for a
 later state; `ignore` drops it.
+
+A machine that has to wait for a reply (P's blocking `receive`) waits in a state marked
+`waiting: true`, which handles the reply and defers anything that must wait. If a run
+ends, with no machine able to run, while a machine is still in a `waiting` state, that's
+a **deadlock** bug: the reply never came. A machine idle in an ordinary state at the end
+of a run is fine.
 
 Specs see the events they `observe`, from sends and announces, synchronously. A spec that
 is in a `hot` state when the run ends, or that stays hot forever, is a **liveness** bug.
@@ -117,6 +123,9 @@ state other than `const` declarations.
 - **Lossy network:** in the receiver, `if (ctx.chooseBool()) { /* drop */ } else { send }`.
   Bound the drops with a counter var if a spec needs eventual progress: unbounded drops
   can starve any retry, which shows up as a liveness bug.
+- **Request and reply:** send the request, `goto` a `waiting: true` state that handles the
+  reply (and `defer`s other requests if they must wait). A lost reply then shows up as a
+  deadlock without writing a spec for it.
 - **Timer:** a machine that answers `StartTimer` with `Timeout`. The checker decides when
   it fires relative to everything else, which is exactly the race you want to test.
 - **Crash:** a machine that can `ctx.halt()` on a nondeterministic choice, or a failure

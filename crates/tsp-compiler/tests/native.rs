@@ -257,6 +257,27 @@ fn announces_go_with_the_action_before_them() {
     assert_eq!(outcome(&run(&src, None, 1, 1)), "pass");
 }
 
+/// A run that ends with a machine in a `waiting` state is a deadlock, as P reports a
+/// machine blocked in `receive`; a machine idle in another state is not.
+#[test]
+fn a_run_that_ends_in_a_waiting_state_is_a_deadlock() {
+    let src = source("tests/native/waiting.ts");
+    let r = run(&src, None, 1, 1);
+    let Status::Bug(b) = &r.status else {
+        panic!("expected a deadlock, got {r:?}")
+    };
+    assert_eq!(b.kind, "deadlock");
+    assert_eq!(b.machine.as_deref(), Some("Client"));
+    assert_eq!(b.state.as_deref(), Some("AwaitingReply"));
+    assert!(b.message.contains("Client(1) is waiting"), "{}", b.message);
+    // The server always answers: no deadlock.
+    let answers = inject(&src, "if (ctx.chooseBool()) {", "if (true) {");
+    assert_eq!(outcome(&run(&answers, None, 1, 1)), "pass");
+    // Not marked `waiting`: the client may idle in AwaitingReply, as in P.
+    let idle = inject(&src, "      waiting: true,\n", "");
+    assert_eq!(outcome(&run(&idle, None, 1, 1)), "pass");
+}
+
 /// A goto cycle never reaches a scheduling point: the work bound stops it.
 #[test]
 fn goto_cycles_stop() {
