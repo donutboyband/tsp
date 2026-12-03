@@ -4,8 +4,10 @@
 //! is copy-on-write through `Rc`, so a copy is cheap until one side changes.
 
 use std::cmp::Ordering;
-use std::collections::{BTreeMap, BTreeSet};
+use std::hash::{Hash, Hasher};
 use std::rc::Rc;
+
+pub use super::slots::{SlotMap, SlotSet};
 
 #[derive(Debug, Clone)]
 pub enum Value {
@@ -22,8 +24,10 @@ pub enum Value {
     /// A named tuple's fields, in type order.
     Tuple(Rc<Vec<Value>>),
     Seq(Rc<Vec<Value>>),
-    Set(Rc<BTreeSet<Value>>),
-    Map(Rc<BTreeMap<Value, Value>>),
+    /// A set, in P's enumeration order (see [`SlotSet`]).
+    Set(Rc<SlotSet>),
+    /// A map, in P's enumeration order (see [`SlotMap`]).
+    Map(Rc<SlotMap>),
 }
 
 impl Value {
@@ -96,11 +100,43 @@ impl PartialOrd for Value {
 
 impl PartialEq for Value {
     fn eq(&self, other: &Self) -> bool {
-        self.cmp(other) == Ordering::Equal
+        match (self, other) {
+            // Without sorting, as ordering them would.
+            (Value::Set(a), Value::Set(b)) => Rc::ptr_eq(a, b) || a == b,
+            (Value::Map(a), Value::Map(b)) => Rc::ptr_eq(a, b) || a == b,
+            _ => self.cmp(other) == Ordering::Equal,
+        }
     }
 }
 
 impl Eq for Value {}
+
+/// Agrees with equality: `-0.0` hashes as `0.0`, and sets and maps whatever their order.
+impl Hash for Value {
+    fn hash<H: Hasher>(&self, state: &mut H) {
+        state.write_u8(self.rank());
+        match self {
+            Value::Null => {}
+            Value::Bool(b) => state.write_u8(*b as u8),
+            Value::Int(i) => state.write_i64(*i),
+            Value::Float(f) => state.write_u64((f + 0.0).to_bits()),
+            Value::Str(s) => s.hash(state),
+            Value::Enum(a, b) => {
+                state.write_u32(*a);
+                state.write_u32(*b);
+            }
+            Value::Machine(m) => state.write_u32(*m),
+            Value::Tuple(t) | Value::Seq(t) => {
+                state.write_usize(t.len());
+                for x in t.iter() {
+                    x.hash(state);
+                }
+            }
+            Value::Set(s) => s.hash(state),
+            Value::Map(m) => m.hash(state),
+        }
+    }
+}
 
 /// A float as P prints it (C#'s shortest round-trip `double.ToString()`).
 pub fn format_double(f: f64) -> String {

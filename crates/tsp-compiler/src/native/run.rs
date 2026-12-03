@@ -779,7 +779,7 @@ impl<'c> Runtime<'c> {
                     (Value::Map(m), PathStep::Map(k)) => {
                         let m = Rc::make_mut(m);
                         if insert && j + 1 == n {
-                            m.entry(k).or_insert(Value::Null)
+                            m.get_or_null(k)
                         } else {
                             match m.get_mut(&k) {
                                 Some(v) => v,

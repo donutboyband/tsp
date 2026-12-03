@@ -343,8 +343,7 @@ cargo run --release --example search_bench -- confirm --seeds 5 --cap 5000
 ```
 
 Over the corpus and the hard bugs (5 seeds each, native `auto`), the first run confirmed
-44 of 75 bugs. The misses were three semantic gaps and two reporting ones, all now fixed
-except the last:
+44 of 75 bugs. The misses were three semantic gaps and two reporting ones, all now fixed:
 
 - Snap Pea's specs see a send when the machine reaches it, a step before the event is
   queued; native showed it to them only when it was queued. Native now matches.
@@ -353,15 +352,16 @@ except the last:
   (Snap Pea names the machine that called it). Both now match.
 - Index and key errors are reported as the .NET exceptions P throws on Snap Pea; the
   comparison treats them as the same failure.
-- **Not fixed:** native sets and maps iterate in sorted order, Snap Pea's in insertion
-  order (as .NET's `HashSet` does). A loop over a set sends in a different order, and
-  `choose` from a set picks a different element for the same index. Raft's View loops
-  over its server sets, so long Raft schedules drift apart.
+- Native sets and maps iterated in sorted order, Snap Pea's in insertion-slot order (as
+  .NET's `HashSet` and `Dictionary` do: a new entry takes the most recently freed slot,
+  else the next one). A loop over a set sent in a different order, and `choose` picked a
+  different element for the same index, so long Raft schedules drifted apart. Native
+  sets and maps now keep the same slots (`native/slots.rs`); equality, ordering and
+  hashing still ignore the order. Lookups scan up to 8 slots and use a hash index past
+  that; per-schedule cost is unchanged (0.50× Snap Pea).
 
-With the fixes, **64 of 75 bugs confirm**: all 55 corpus bugs
-and 2PC's. The 11 that don't are all in the hard Raft tests: 9 schedules can't be
-followed (a send from the View goes to a different server) and 2 reach the same
-assertion with different log values. Both come from set iteration order.
+Before the set-order fix, 64 of 75 confirmed (the 11 misses were all hard Raft bugs).
+With it, **all 75 bugs confirm**.
 
 The search measurements above were taken before the send-timing change, which changes
 when specs see sends.

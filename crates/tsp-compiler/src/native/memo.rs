@@ -17,12 +17,12 @@
 //! are never stored. The result is the same as running the call, so schedules don't
 //! change.
 
-use std::collections::{BTreeMap, BTreeSet, HashMap};
-use std::hash::{BuildHasherDefault, Hasher};
+use std::collections::HashMap;
 use std::rc::{Rc, Weak};
 
 use super::code::{Code, Place, E, K, S};
-use super::value::Value;
+use super::slots::FxBuild;
+use super::value::{SlotMap, SlotSet, Value};
 
 /// Marks the module functions worth caching ([`super::code::Fun::memo`]).
 pub fn analyze(code: &mut Code) {
@@ -163,8 +163,8 @@ enum Key {
 enum Pin {
     Str(Weak<str>),
     Vec(Weak<Vec<Value>>),
-    Set(Weak<BTreeSet<Value>>),
-    Map(Weak<BTreeMap<Value, Value>>),
+    Set(Weak<SlotSet>),
+    Map(Weak<SlotMap>),
 }
 
 fn key(v: &Value) -> Key {
@@ -208,41 +208,10 @@ struct Entry {
     _pins: Vec<Pin>,
 }
 
-/// A fast multiplicative hasher: keys are a few small words, and nothing here is
-/// attacker-chosen, so SipHash's protection isn't needed.
-#[derive(Default)]
-struct Fx(u64);
-
-impl Hasher for Fx {
-    fn write(&mut self, bytes: &[u8]) {
-        for &b in bytes {
-            self.write_u64(b as u64);
-        }
-    }
-    fn write_u8(&mut self, n: u8) {
-        self.write_u64(n as u64);
-    }
-    fn write_u32(&mut self, n: u32) {
-        self.write_u64(n as u64);
-    }
-    fn write_usize(&mut self, n: usize) {
-        self.write_u64(n as u64);
-    }
-    fn write_i64(&mut self, n: i64) {
-        self.write_u64(n as u64);
-    }
-    fn write_u64(&mut self, n: u64) {
-        self.0 = (self.0.rotate_left(5) ^ n).wrapping_mul(0x51_7c_c1_b7_27_22_0a_95);
-    }
-    fn finish(&self) -> u64 {
-        self.0
-    }
-}
-
 /// One schedule's cached calls.
 #[derive(Default)]
 pub struct Memo {
-    map: HashMap<(u32, Vec<Key>), Entry, BuildHasherDefault<Fx>>,
+    map: HashMap<(u32, Vec<Key>), Entry, FxBuild>,
     keys: Vec<Key>,
 }
 

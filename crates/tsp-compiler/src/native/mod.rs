@@ -13,6 +13,7 @@ pub mod compile;
 pub mod confirm;
 pub mod memo;
 pub mod run;
+pub mod slots;
 pub mod value;
 
 use std::sync::atomic::{AtomicUsize, Ordering};

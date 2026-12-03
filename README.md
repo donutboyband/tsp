@@ -62,8 +62,8 @@ cargo build --release
   means what it does for Snap Pea: N steps for PCT and POS schedules, 10N for random ones
   (default N = 10,000). Snap Pea stays the default and the reference: `--confirm` replays
   a native bug's schedule on Snap Pea and reports whether it fails the same way there.
-  Native sets and maps iterate in sorted order, Snap Pea's in insertion order, so a model
-  that loops over a set (or `choose`s from one) can't always be confirmed.
+  Sets and maps enumerate in the same order on both engines (P's insertion-slot order),
+  so loops and `choose` over them follow the same schedule.
 - Human output shows the first 40 and last 60 steps of a long trace (a liveness bug can run
   to the step bound); `--json` always has the full trace.
 
