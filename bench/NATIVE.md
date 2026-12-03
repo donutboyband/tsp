@@ -7,11 +7,12 @@ bugs in about the same number of schedules. Neither engine finds the unreliable-
 with random schedules in 20 × 20,000 tries; Snap Pea's default `auto` strategy does.
 
 So a native interpreter is a modest speedup, not a large one. What the engine buys is control over
-search. The search comparisons below were measured before two fixes, and need to be run
-again before they say anything (see [Search strategies](#search-strategies)): native
-announces were delayed to a later step, which let POS reach bug orderings Snap Pea can't,
-and schedule seeds overlapped, so schedule *i + 1* replayed schedule *i* one draw later.
-(The default step bounds were already Snap Pea's; only an explicit `--max-steps` differed.)
+search, and there it is not yet ahead: **native `auto` needs 1.7–3.5× as many schedules
+as Snap Pea's portfolio on the three hard Raft bugs, and takes 1.2–2.7× less time**,
+thanks to the cheaper schedules (see [Search strategies](#search-strategies)). Earlier
+versions of this file claimed fewer schedules; those numbers came from two engine bugs,
+since fixed: announces were delayed to a later step, which let POS reach orderings P
+doesn't allow, and schedule seeds overlapped.
 
 ## Setup
 
@@ -106,7 +107,6 @@ Random strategy, one worker, seeds 1–20, at most 20000 schedules per seed. Med
 | oneClientThreeServersUnreliable | Snap Pea | 0/20 | – | – |
 |  | native | 0/20 | – | – |
 
-[exited with code 0]
 
 The injected client/server and espresso faults fail within a few schedules on both
 engines, so their medians are noise. 2PC's bug takes a few hundred schedules on both; the
@@ -153,105 +153,68 @@ pooled frames, or running some calls without a frame.
 
 ## Search strategies
 
-> **Stale.** Everything in this section was measured before the fixes listed at the
-> top. Since then announces go with the action before them (as in Snap Pea) and seeds
-> are mixed. Native POS no longer finds the
-> five-server Raft bug in 150,000 schedules (seeds 1–2), and Snap Pea's POS doesn't
-> in 20,000 either; native PCT and `auto` still find it (seeds 1–3, in 3–1,011
-> schedules). The tables need to be measured again.
-
 PCT (probabilistic concurrency testing) gives machines random priorities, always runs the
 highest enabled one, and at *depth* random steps drops the running machine to the lowest
 priority. It is unfair, so its schedules use the unfair step bound (a tenth of the fair
 one) and skip the liveness temperature check. The native engine's `--strategy pct` uses
-depth 10, as Snap Pea's does; `auto` runs a random schedule, then PCT at 10, then at 20,
-then POS (below), in turn. Change points fall among the first *n* steps, *n* estimated from 8 random
-schedules of the same seed, so every schedule replays from its index.
-
-One worker, seeds 1–5, at most 20000 schedules per seed. Medians over the seeds that found the bug.
-
-| Test | Engine | Strategy | found | schedules to bug | ms to bug |
-|---|---|---|---|---|---|
-| tcMultipleClientsWithFailure | Snap Pea | auto | 5/5 | 5 | 37.2 |
-|  | Snap Pea | pct 10 | 5/5 | 1588 | 125.3 |
-|  | native | auto | 5/5 | 1214 | 56.9 |
-|  | native | pct 1 | 5/5 | 10585 | 473.8 |
-|  | native | pct 3 | 5/5 | 3290 | 150.1 |
-|  | native | pct 10 | 5/5 | 979 | 46.0 |
-|  | native | pct 20 | 5/5 | 595 | 28.3 |
-| oneClientThreeServersUnreliable | Snap Pea | auto | 5/5 | 207 | 288.6 |
-|  | Snap Pea | pct 10 | 5/5 | 796 | 693.1 |
-|  | native | auto | 5/5 | 2148 | 1208.1 |
-|  | native | pct 1 | 0/5 | – | – |
-|  | native | pct 3 | 3/5 | 14772 | 12086.4 |
-|  | native | pct 10 | 5/5 | 295 | 150.0 |
-|  | native | pct 20 | 5/5 | 1478 | 537.1 |
-| oneClientFiveServersUnreliable | Snap Pea | auto | 5/5 | 262 | 661.0 |
-|  | Snap Pea | pct 10 | 5/5 | 519 | 642.0 |
-|  | native | auto | 5/5 | 1092 | 1482.6 |
-|  | native | pct 1 | 0/5 | – | – |
-|  | native | pct 3 | 2/5 | 3532 | 5714.3 |
-|  | native | pct 10 | 5/5 | 611 | 644.2 |
-|  | native | pct 20 | 5/5 | 238 | 204.1 |
-| twoClientsThreeServersUnreliable | Snap Pea | auto | 5/5 | 564 | 1132.3 |
-|  | Snap Pea | pct 10 | 5/5 | 1214 | 1540.5 |
-|  | native | auto | 5/5 | 452 | 621.4 |
-|  | native | pct 1 | 0/5 | – | – |
-|  | native | pct 3 | 1/5 | 3042 | 5232.7 |
-|  | native | pct 10 | 5/5 | 843 | 1021.2 |
-|  | native | pct 20 | 5/5 | 138 | 128.4 |
-
-- Random schedules never find the Raft bug (0 of 20 seeds above). PCT at depth 10 finds
-  it on every seed, in about as many schedules as Snap Pea's PCT at depth 10, in less
-  time. Depth 20 is faster still on two of the three tests.
-- Depths 1 and 3 are too shallow: the bug needs several orderings forced at once.
-- These `auto` rows are from the first mix (random, then depths 3, 10 and 20). Dropping
-  depth 3, the current mix finds the bug on every seed (1–5) with these medians:
-
-| Test | Snap Pea auto: schedules, ms | native auto: schedules, ms |
-|---|---|---|
-| oneClientThreeServersUnreliable | 207, 289 | 710, 270 |
-| oneClientFiveServersUnreliable | 262, 661 | 561, 498 |
-| twoClientsThreeServersUnreliable | 564, 1,132 | 686, 493 |
-
-(Native: with skewed choices and after the optimizations; the skew changed which
-schedules run, so these differ from the PCT-only rows above.)
-
-- In 2PC with failures, both engines' PCT find the read/write assertion; Snap Pea's
-  portfolio finds it in 5 schedules.
-
-### POS, and a fresh comparison
+depth 10, as Snap Pea's does. Change points fall among the first *n* steps, *n*
+estimated from 8 random schedules of the same seed, so every schedule replays from its
+index.
 
 POS (partial order sampling) gives each machine's next action a random priority and runs
 the highest enabled one. After it runs, that machine and every enabled machine whose next
 action is on the same queue (sends to the same target, or the target's own receive) draw
-new priorities; the rest keep theirs. Conflicting steps are then reordered at random
-each time, while independent steps don't reshuffle the schedule. Like PCT it can starve
-a machine, so it uses the unfair step bound. `--strategy pos` runs it on either engine
-(Snap Pea has its own POS).
+new priorities; the rest keep theirs. Like PCT it can starve a machine, so it uses the
+unfair step bound. `--strategy pos` runs it on either engine (Snap Pea has its own POS).
 
-One worker, seeds 1–10, at most 20,000 schedules; medians of schedules to the bug and ms
-to the bug (all 10 seeds found it unless noted):
+`auto` takes turns between a random schedule, PCT at 10, PCT at 20 and POS, and skews
+each schedule's random choices low for one round and high for the next.
 
-| Test | Snap Pea auto | Snap Pea pos | native pos | native auto, before | native auto, with POS |
+```bash
+cargo run --release --example native_bench -- --seeds 10 --bug-cap 20000 --only search --depths 10,20
+```
+
+One worker, seeds 1–10, at most 20,000 schedules per seed. Medians
+over the seeds that found the bug.
+
+| Test | Engine | Strategy | found | schedules to bug | ms to bug |
 |---|---|---|---|---|---|
-| tcMultipleClientsWithFailure (2PC) | 10, 362 ms | 4,119 (5/10) | 1,047, 34 ms | 4, 19 ms | 5, 20 ms |
-| oneClientThreeServersUnreliable | 1,144, 1,450 ms | 0/10 | 399, 104 ms | 587, 177 ms | 583, 198 ms |
-| oneClientFiveServersUnreliable | 338, 920 ms | 0/10 | 266, 154 ms | 470, 320 ms | 288, 202 ms |
-| twoClientsThreeServersUnreliable | 690, 1,328 ms | 0/10 | 473, 286 ms | 360, 206 ms | 228, 142 ms |
+| tcMultipleClientsWithFailure | Snap Pea | auto | 10/10 | 10 | 37.8 |
+|  | Snap Pea | pct 10 | 10/10 | 1248 | 97.0 |
+|  | Snap Pea | pos | 5/10 | 4120 | 357.2 |
+|  | native | auto | 10/10 | 5 | 3.4 |
+|  | native | pos | 10/10 | 630 | 18.3 |
+|  | native | pct 10 | 10/10 | 628 | 19.5 |
+|  | native | pct 20 | 10/10 | 984 | 31.4 |
+| oneClientThreeServersUnreliable | Snap Pea | auto | 10/10 | 1145 | 1433.5 |
+|  | Snap Pea | pct 10 | 10/10 | 2096 | 1664.2 |
+|  | Snap Pea | pos | 0/10 | – | – |
+|  | native | auto | 10/10 | 1903 | 523.1 |
+|  | native | pos | 0/10 | – | – |
+|  | native | pct 10 | 9/10 | 1720 | 377.3 |
+|  | native | pct 20 | 8/10 | 2382 | 502.6 |
+| oneClientFiveServersUnreliable | Snap Pea | auto | 10/10 | 340 | 877.3 |
+|  | Snap Pea | pct 10 | 10/10 | 664 | 812.7 |
+|  | Snap Pea | pos | 0/10 | – | – |
+|  | native | auto | 10/10 | 1174 | 732.4 |
+|  | native | pos | 0/10 | – | – |
+|  | native | pct 10 | 10/10 | 1142 | 511.2 |
+|  | native | pct 20 | 10/10 | 760 | 309.2 |
+| twoClientsThreeServersUnreliable | Snap Pea | auto | 10/10 | 690 | 1266.1 |
+|  | Snap Pea | pct 10 | 10/10 | 1024 | 1344.0 |
+|  | Snap Pea | pos | 0/10 | – | – |
+|  | native | auto | 10/10 | 1167 | 590.7 |
+|  | native | pos | 0/10 | – | – |
+|  | native | pct 10 | 10/10 | 434 | 197.2 |
+|  | native | pct 20 | 10/10 | 760 | 245.3 |
 
-- Over 10 seeds, the earlier native `auto` (random, then PCT at 10 and 20) already needed
-  fewer schedules than Snap Pea's portfolio on three of the four tests; the 5-seed table
-  above overstated the gap. Five-server Raft was the exception.
-- Native POS alone is the best single strategy on Raft, but slow on 2PC, whose bug the
-  skewed random and PCT schedules find in a handful. So `auto` now takes turns between a
-  random schedule, PCT at 10, PCT at 20, and POS. That fixed five-server Raft (470 to 288
-  schedules) and helped the two-client test (360 to 228), with the others about even. The
-  native engine now needs fewer schedules than Snap Pea's portfolio on all four, and
-  takes 2–18× less time.
-- Snap Pea's POS found none of the Raft bugs. Its POS works on Snap Pea's finer steps;
-  here, one machine's handler is one step and every action on the same queue counts as a
-  race, which seems to suit message-passing protocols better.
+- Neither engine's POS finds any Raft bug in 20,000 schedules. So a quarter of native
+  `auto`'s schedules are spent on a strategy that can't find these bugs, which accounts
+  for part of its gap to Snap Pea's portfolio.
+- Native PCT alone at depth 10 or 20 is about as good as Snap Pea's PCT at 10 in
+  schedules (better on the two-client test, worse on three servers), and faster in time.
+- On 2PC both engines' `auto` find the bug in a handful of schedules (5 native, 10 Snap
+  Pea); native POS and PCT need about 630.
 - Results stay the same with any number of workers: each schedule's kind and seed come
   from its index.
 
@@ -278,11 +241,18 @@ share found and the geometric mean, over cases, of the median schedules to the b
 counting a miss as twice the cap. Both runners cap their own memory (`--max-rss-mb`,
 3 GB by default) and use at most 4 threads.
 
+With the fixes, one run (20 seeds, at most 5,000 schedules) found 218 of 260 corpus runs,
+geometric mean 30.4 schedules, and 79 of 80 hard-bug runs, geometric mean 250.9
+schedules. Two Raft mutants (lines 435 and 824) were found by no seed.
+
 The corpus tells strategies apart: several mutants are found by the first random
 schedule but never by PCT or POS, whose unfair schedules skip the liveness temperature
 check; others only by PCT or POS.
 
 ### Drawing settings per schedule: no better
+
+Measured before the announce and seed fixes, so the numbers aren't comparable with the
+ones above, though the variants were compared on equal terms.
 
 `auto` cycles through fixed settings: random, PCT 10, PCT 20, POS, with a skew that
 alternates between low and high each round (a bool takes its unlikely value once in 8,

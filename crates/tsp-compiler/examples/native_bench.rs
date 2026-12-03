@@ -10,7 +10,7 @@
 //!
 //! 1. Checking cost on tests that pass: per schedule and per step.
 //! 2. Bug finding: schedules and time to the first bug, per seed.
-//! 3. Search: Snap Pea's auto and PCT against native auto and PCT at several depths, on
+//! 3. Search: Snap Pea's auto, PCT and POS against native auto, POS and PCT at several depths, on
 //!    the bugs random schedules miss.
 //!
 //! Steps differ between the engines. Snap Pea's step is a scheduling point (create, send,
@@ -353,9 +353,19 @@ fn main() {
                     Box::new(move |s| snappea_with(&m.p, t, s, cap, StrategyKind::Pct, 10)),
                 ),
                 (
+                    "Snap Pea",
+                    "pos".into(),
+                    Box::new(move |s| snappea_with(&m.p, t, s, cap, StrategyKind::Pos, 0)),
+                ),
+                (
                     "native",
                     "auto".into(),
                     Box::new(move |s| native_with(&m.code, t, s, cap, Strategy::Auto, None)),
+                ),
+                (
+                    "native",
+                    "pos".into(),
+                    Box::new(move |s| native_with(&m.code, t, s, cap, Strategy::Pos, None)),
                 ),
             ];
             for d in a.depths.clone() {
