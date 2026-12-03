@@ -1,6 +1,7 @@
-//! The TS subset's rejection messages (SPEC §6). Each says what was found, why it can't be
-//! modeled, and what to write instead. The lowering is a whitelist: anything it does not
-//! know how to lower is rejected, and the constructs below get these specific messages.
+//! The TS subset's rejection messages (see docs/MODELING.md). Each says what was found,
+//! why it can't be modeled, and what to write instead. The lowering is a whitelist:
+//! anything it does not know how to lower is rejected, and the constructs below get these
+//! specific messages.
 
 use crate::diag::{Diagnostic, TsSpan};
 

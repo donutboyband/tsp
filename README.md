@@ -15,11 +15,27 @@ model.ts ─► oxc ─► subset check + lowering ─► typed IR ─► TSP na
 
 The CLI is `tsp`; the authoring package is `tsp` (`packages/tsp`).
 
+## Get started
+
+```bash
+git clone https://github.com/donutboyband/tsp && cd tsp
+scripts/setup.sh                 # checks Rust ≥ 1.87, builds the CLI, installs the TS package's dev deps
+./target/release/tsp check examples/payments/payments.ts
+```
+
+| Doc | For |
+|---|---|
+| [docs/MODELING.md](docs/MODELING.md) | Writing models: the API, data types, what the subset allows, patterns, use cases. |
+| [docs/CLI.md](docs/CLI.md) | Every command and flag, output formats, the JSON schema, exit codes. |
+| [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) | How lowering and the engine work, module by module. |
+| [AGENTS.md](AGENTS.md) | Orientation for contributors and coding agents: rules, layout, tests, common tasks. |
+| [bench/NATIVE.md](bench/NATIVE.md) | Engine measurements and the design decisions behind them. |
+
 ## Status
 
 | Milestone | State |
 |---|---|
-| **M0** spike | Done. The KYC model (`examples/kyc/kyc.ts`, with its hand-written P in `spikes/kyc.p`): deleting `"VerifyResult"` from `Rejected.ignore` reports `unhandled-event` at the TS `Rejected:` line, and restoring it passes. |
+| **M0** spike | Done. The KYC model (`examples/kyc/kyc.ts`): deleting `"VerifyResult"` from `Rejected.ignore` reports `unhandled-event` at the TS `Rejected:` line, and restoring it passes. |
 | **M1** core subset | Done, including named handlers. Four self-checking semantics models exercise every construct (see Tests). 25 invalid models check the rejections. |
 | **M2** spans + output | Done: bug location, every trace step (sends and announces at the exact call that ran, handled events at their `on:` handler, state entries at the state), enum values printed by name, no generated-P location in any output, `--json` schema v1, exit codes 0/1/2/3. |
 | **M3** tutorials | Done: ClientServer, TwoPhaseCommit, EspressoMachine, FailureDetector and Raft are ported (`examples/tutorials/`) and give upstream's results, including with upstream's injected faults. |
@@ -30,6 +46,7 @@ The CLI is `tsp`; the authoring package is `tsp` (`packages/tsp`).
 
 ```bash
 cargo build --release
+./target/release/tsp check examples/payments/payments.ts  # pass, exit 0
 ./target/release/tsp check examples/kyc/kyc.ts            # pass, exit 0
 ./target/release/tsp check examples/kyc/kyc.ts --json     # machine-readable
 ./target/release/tsp check models/                        # every model file under a directory
@@ -178,8 +195,8 @@ What the ports had to change, and why:
   reports panics. `native_bench.rs` measures checking cost, bug finding and search
   strategies; `search_bench.rs` measures search over a corpus of injected bugs
   ([`bench/NATIVE.md`](bench/NATIVE.md)).
-- `bench/`: the engine's benchmark notes (`NATIVE.md`), the search corpus, and upstream's
-  hand-written Raft P (`raft-p/`, unchanged) for reference.
+- `bench/`: the engine's benchmark notes (`NATIVE.md`) and the search corpus
+  (`search-corpus.json`, read by `search_bench`).
 
 ## Tests
 
@@ -261,7 +278,9 @@ without a location. CI runs it on the repo and the TypeScript lib files.
 2. A warning for a var aliased by a local while it is updated in place would catch the
    copies described in the performance tip, including an inner map built in a `const`
    before a nested update.
-3. An exhaustive mode for small models, so a pass can say "proved" instead of "no bugs in
+3. Show `console.log` output in traces: it lowers to P's `print`, but the engine evaluates
+   it and drops the result.
+4. An exhaustive mode for small models, so a pass can say "proved" instead of "no bugs in
    N schedules".
 
 TSP pins oxc `=0.161.0` and needs Rust ≥ 1.87.

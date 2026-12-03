@@ -1,4 +1,4 @@
-//! Output for people (`human`) and for agents and CI (`json`). See SPEC §8.
+//! Output for people (`human`) and for agents and CI (`json`). See docs/CLI.md.
 //!
 //! JSON schema (stable; `schemaVersion` changes on breaking edits):
 //! `{ schemaVersion, status: "pass"|"bug"|"error", file, testCase, schedules, durationMs,
@@ -38,7 +38,7 @@ fn step_json(i: usize, s: &TraceStep) -> Value {
         "event": s.event,
         "target": s.target,
         "payload": s.payload,
-        "text": s.text,
+        "text": step_text(s),
         "location": loc_json(&s.location),
     })
 }
@@ -161,48 +161,8 @@ pub fn human(file: &str, index: &LineIndex, r: &CheckReport, color: bool) -> Str
                     continue;
                 }
                 let what = match s.kind.as_str() {
-                    "send" => format!(
-                        "{} sends {}{} to {}",
-                        s.machine.as_deref().unwrap_or("?"),
-                        s.event.as_deref().unwrap_or("?"),
-                        s.payload
-                            .as_ref()
-                            .map(|p| format!(" {}", payload_text(p)))
-                            .unwrap_or_default(),
-                        s.target.as_deref().unwrap_or("?")
-                    ),
-                    "announce" => format!(
-                        "{} announces {}{}",
-                        s.machine.as_deref().unwrap_or("?"),
-                        s.event.as_deref().unwrap_or("?"),
-                        s.payload
-                            .as_ref()
-                            .map(|p| format!(" {}", payload_text(p)))
-                            .unwrap_or_default()
-                    ),
-                    "dequeue" => format!(
-                        "{} handles {} in {}",
-                        s.machine.as_deref().unwrap_or("?"),
-                        s.event.as_deref().unwrap_or("?"),
-                        s.state.as_deref().unwrap_or("?")
-                    ),
-                    "enter" => format!(
-                        "{} enters {}",
-                        s.machine.as_deref().unwrap_or("?"),
-                        s.state.as_deref().unwrap_or("?")
-                    ),
-                    "monitor" => format!(
-                        "{} observes {}{} in {}",
-                        s.machine.as_deref().unwrap_or("?"),
-                        s.event.as_deref().unwrap_or("?"),
-                        s.payload
-                            .as_ref()
-                            .map(|p| format!(" {}", payload_text(p)))
-                            .unwrap_or_default(),
-                        s.state.as_deref().unwrap_or("?")
-                    ),
                     "bug" => format!("{red}{}{reset}", s.text),
-                    _ => s.text.clone(),
+                    _ => step_text(s),
                 };
                 let at = s
                     .location
@@ -214,4 +174,51 @@ pub fn human(file: &str, index: &LineIndex, r: &CheckReport, color: bool) -> Str
         }
     }
     out
+}
+
+/// A trace step in one line, as the human output and JSON `text` give it.
+pub fn step_text(s: &TraceStep) -> String {
+    match s.kind.as_str() {
+        "send" => format!(
+            "{} sends {}{} to {}",
+            s.machine.as_deref().unwrap_or("?"),
+            s.event.as_deref().unwrap_or("?"),
+            s.payload
+                .as_ref()
+                .map(|p| format!(" {}", payload_text(p)))
+                .unwrap_or_default(),
+            s.target.as_deref().unwrap_or("?")
+        ),
+        "announce" => format!(
+            "{} announces {}{}",
+            s.machine.as_deref().unwrap_or("?"),
+            s.event.as_deref().unwrap_or("?"),
+            s.payload
+                .as_ref()
+                .map(|p| format!(" {}", payload_text(p)))
+                .unwrap_or_default()
+        ),
+        "dequeue" => format!(
+            "{} handles {} in {}",
+            s.machine.as_deref().unwrap_or("?"),
+            s.event.as_deref().unwrap_or("?"),
+            s.state.as_deref().unwrap_or("?")
+        ),
+        "enter" => format!(
+            "{} enters {}",
+            s.machine.as_deref().unwrap_or("?"),
+            s.state.as_deref().unwrap_or("?")
+        ),
+        "monitor" => format!(
+            "{} observes {}{} in {}",
+            s.machine.as_deref().unwrap_or("?"),
+            s.event.as_deref().unwrap_or("?"),
+            s.payload
+                .as_ref()
+                .map(|p| format!(" {}", payload_text(p)))
+                .unwrap_or_default(),
+            s.state.as_deref().unwrap_or("?")
+        ),
+        _ => s.text.clone(),
+    }
 }

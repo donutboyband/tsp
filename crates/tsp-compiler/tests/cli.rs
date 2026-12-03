@@ -1,4 +1,4 @@
-//! The CLI contract (SPEC §8–9): exit codes and JSON shapes, run against the real binary.
+//! The CLI contract (docs/CLI.md): exit codes and JSON shapes, run against the real binary.
 
 use std::path::{Path, PathBuf};
 use std::process::Command;

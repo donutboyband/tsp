@@ -1,4 +1,25 @@
+# Build output
 target/
-node_modules/
-*.tsbuildinfo
 out/
+packages/tsp/dist/
+*.tsbuildinfo
+
+# Dependencies
+node_modules/
+
+# P toolchain output (when comparing against `p check`)
+PCheckerOutput/
+PGenerated/
+
+# Local tooling and secrets
+.claude/settings.local.json
+.env
+.env.*
+*.log
+corpus.txt
+
+# OS and editor files
+.DS_Store
+.idea/
+.vscode/
+*.swp

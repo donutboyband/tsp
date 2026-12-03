@@ -1,9 +1,9 @@
 /**
- * tsp: write P-semantics models (communicating state machines) in TypeScript.
+ * TSP: write P-semantics models (communicating state machines) in TypeScript.
  *
- * This module exists for `tsc` and your editor. The `tsp` compiler reads model files
- * statically and lowers them to P. Nothing here runs during checking, and the
- * functions below are thin stubs.
+ * This module exists for `tsc` and your editor. The `tsp` CLI reads model files
+ * statically, lowers them to a typed IR and checks them with its native engine. Nothing
+ * here runs during checking, and the functions below are thin stubs.
  *
  * Model data is immutable: P copies values on assignment, and TS shares references, so
  * `vars` are readonly and every change goes through `ctx.update(...)` or the

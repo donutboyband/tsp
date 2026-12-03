@@ -1,4 +1,4 @@
-//! The `tsp` CLI (SPEC §9).
+//! The `tsp` CLI. Reference: docs/CLI.md.
 //!
 //!   tsp check <file.ts|dir> [--test <name>] [--schedules N] [--max-steps N] [--seed N]
 //!                       [--workers N] [--strategy auto|random|pct|pos] [--json]

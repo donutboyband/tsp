@@ -1,4 +1,4 @@
-//! Model types and their P spelling (see SPEC §7).
+//! Model types and their P spelling (see docs/MODELING.md).
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Ty {

@@ -32,7 +32,7 @@ fn kyc_passes() {
     assert!(r.schedules > 0);
 }
 
-/// SPEC M0: deleting `ignore: ["VerifyResult"]` reports a bug; restoring it passes.
+/// Milestone M0: deleting `ignore: ["VerifyResult"]` reports a bug; restoring it passes.
 #[test]
 fn kyc_without_ignore_reports_unhandled_event_at_the_ts_state() {
     let buggy = KYC.replace(
@@ -108,7 +108,14 @@ fn json_report_has_the_stable_shape() {
     assert_eq!(v["testCase"], "tcMain");
     assert_eq!(v["bug"]["kind"], "unhandled-event");
     assert_eq!(v["bug"]["location"]["file"], "kyc.ts");
-    assert!(v["bug"]["trace"].as_array().unwrap().len() > 5);
+    let trace = v["bug"]["trace"].as_array().unwrap();
+    assert!(trace.len() > 5);
+    // Every step carries the one-line description the human output prints.
+    for s in trace {
+        assert!(!s["text"].as_str().unwrap().is_empty(), "{s}");
+    }
+    let send = trace.iter().find(|s| s["kind"] == "send").expect("a send");
+    assert!(send["text"].as_str().unwrap().contains(" sends "), "{send}");
     assert_eq!(tsp_compiler::report::exit_code(&r), 1);
 }
 
