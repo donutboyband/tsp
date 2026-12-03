@@ -1,4 +1,3 @@
-# Mirrors snappea's policy.
 # cargo-deny: https://embarkstudios.github.io/cargo-deny/
 # Run locally: cargo deny check
 

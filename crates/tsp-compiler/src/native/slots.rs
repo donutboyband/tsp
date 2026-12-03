@@ -4,9 +4,8 @@
 //! array of slots: a new entry takes the most recently freed slot, or else the next one
 //! at the end, and enumeration walks the slots in order. So iteration order depends on
 //! the order of inserts and removes, not on the values, and a loop over a set, or a
-//! `choose` from one, sees the elements in that order. Snap Pea copies the scheme
-//! (`SlotSet`, `SlotMap`), and so do these, so a native schedule runs the same as on
-//! Snap Pea. Equality, ordering and hashing ignore the order.
+//! `choose` from one, sees the elements in that order. These keep the same slots, so a
+//! schedule enumerates as it would in P. Equality, ordering and hashing ignore the order.
 //!
 //! Lookups scan the slots while there are at most [`SCAN`] of them, as most model
 //! collections are small; past that a hash index from key to slot is kept too.
@@ -375,7 +374,7 @@ mod tests {
             .collect()
     }
 
-    /// The order Snap Pea's `slot_order` test checks, and the same past the scan size.
+    /// .NET's slot order, and the same past the scan size.
     #[test]
     fn slot_order() {
         for n in [4, 20] {

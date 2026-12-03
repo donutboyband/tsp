@@ -60,7 +60,7 @@ impl Ord for Value {
             (Bool(a), Bool(b)) => a.cmp(b),
             (Int(a), Int(b)) => a.cmp(b),
             // A total order, so floats can be set elements and map keys; `-0.0` and `0.0`
-            // are the same key, as in Snap Pea. Comparisons in the model use IEEE rules
+            // are the same key, as in P. Comparisons in the model use IEEE rules
             // instead (`compile::compare`).
             (Float(a), Float(b)) => (a + 0.0).total_cmp(&(b + 0.0)),
             (Str(a), Str(b)) => a.cmp(b),

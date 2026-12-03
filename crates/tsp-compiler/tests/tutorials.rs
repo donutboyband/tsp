@@ -1,15 +1,8 @@
-//! M3: the P tutorial ports in `examples/tutorials/` give the same results as upstream P
-//! (run through `snappea check`), including with upstream's injected faults.
+//! M3: the P tutorial ports in `examples/tutorials/` give the same results as upstream P,
+//! including with upstream's injected faults.
 
 use tsp_compiler::check::{check, Bug, CheckOptions, Status};
 use tsp_compiler::lower::lower;
-
-/// The checker under test: Snap Pea, or the native engine with `TSP_TEST_ENGINE=native`.
-fn engine() -> tsp_compiler::check::Engine {
-    std::env::var("TSP_TEST_ENGINE")
-        .map(|e| e.parse().expect("TSP_TEST_ENGINE"))
-        .unwrap_or_default()
-}
 
 fn source(name: &str) -> String {
     let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
@@ -35,7 +28,6 @@ fn run_for(name: &str, src: &str, test: &str, schedules: usize) -> Status {
             test: Some(test.into()),
             schedules,
             workers: 2,
-            engine: engine(),
             ..Default::default()
         },
     )

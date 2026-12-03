@@ -1,12 +1,12 @@
 //! The `tsp` CLI (SPEC §9).
 //!
 //!   tsp check <file.ts|dir> [--test <name>] [--schedules N] [--max-steps N] [--seed N]
-//!                       [--workers N] [--strategy auto|random|pct|pos] [--engine snappea|native]
-//!                       [--confirm] [--json] [--emit-p <dir>]
+//!                       [--workers N] [--strategy auto|random|pct|pos] [--json]
+//!                       [--emit-p <dir>]
 //!   tsp lower <file.ts> [-o out.p]
 //!   tsp list-tests <file.ts> [--json]
 //!
-//! `--workers` defaults to 1 for Snap Pea and to every core for `--engine native`.
+//! `--workers` defaults to every core.
 
 #[global_allocator]
 static ALLOCATOR: mimalloc::MiMalloc = mimalloc::MiMalloc;
@@ -20,15 +20,12 @@ use tsp_compiler::report;
 
 const USAGE: &str = "usage:
   tsp check <file.ts|dir> [--test <name>] [--schedules N] [--max-steps N] [--seed N] [--workers N]
-            [--strategy auto|random|pct|pos] [--engine snappea|native] [--confirm] [--json]
-            [--emit-p <dir>]
+            [--strategy auto|random|pct|pos] [--json] [--emit-p <dir>]
   tsp lower <file.ts> [-o out.p]
   tsp list-tests <file.ts> [--json]
 
---workers N runs N checker threads; 0 means every core. The default is 1 for Snap Pea and
-every core for --engine native (whose results don't depend on the worker count).
---confirm (with --engine native) replays a bug's schedule on Snap Pea and reports whether
-it fails the same way there.
+--workers N runs N checker threads; 0 (the default) means every core. Results don't
+depend on the worker count.
 
 exit codes: 0 pass, 1 bug found, 2 model or compile error, 3 internal error";
 
@@ -64,7 +61,6 @@ fn parse() -> Result<Args, String> {
     while let Some(arg) = it.next() {
         match arg.as_str() {
             "--json" => a.json = true,
-            "--confirm" => a.opts.confirm = true,
             "--test" => a.opts.test = Some(it.next().ok_or("--test needs a name")?),
             "--schedules" => a.opts.schedules = num(it.next(), "--schedules")?,
             "--max-steps" => a.opts.max_steps = Some(num(it.next(), "--max-steps")?),
@@ -74,12 +70,6 @@ fn parse() -> Result<Args, String> {
                 a.opts.strategy = it
                     .next()
                     .ok_or("--strategy needs auto, random, pct or pos")?
-                    .parse()?
-            }
-            "--engine" => {
-                a.opts.engine = it
-                    .next()
-                    .ok_or("--engine needs snappea or native")?
                     .parse()?
             }
             "--emit-p" => a.emit_p = Some(it.next().ok_or("--emit-p needs a directory")?),
@@ -93,13 +83,8 @@ fn parse() -> Result<Args, String> {
     if a.file.is_empty() {
         return Err(USAGE.into());
     }
-    // The native engine defaults to every core: its result doesn't depend on the worker
-    // count. Snap Pea keeps one worker unless asked.
-    a.opts.workers = match workers {
-        Some(n) => n,
-        None if a.opts.engine == check::Engine::Native => 0,
-        None => a.opts.workers,
-    };
+    // Every core by default: the result doesn't depend on the worker count.
+    a.opts.workers = workers.unwrap_or(0);
     if a.opts.workers == 0 {
         a.opts.workers = std::thread::available_parallelism()
             .map(|n| n.get())

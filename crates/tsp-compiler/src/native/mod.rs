@@ -1,16 +1,12 @@
-//! A native checker: runs the lowered program directly, without P or Snap Pea.
+//! TSP's checker: runs the lowered program directly, with P's semantics.
 //!
 //! `code` resolves the [`crate::ir::Program`] into indexed code, `compile` turns its
-//! bodies into closures, `run` executes one
-//! schedule of a test with a seeded random scheduler, and `check` here runs many schedules
-//! (across worker threads) and replays the first buggy one to record its trace. Results use
-//! the same [`CheckReport`] as the Snap Pea path, so reports print the same way.
-//!
-//! It is an experiment: Snap Pea stays the default checker and the reference for semantics.
+//! bodies into closures, `run` executes one schedule of a test with a seeded scheduler,
+//! and `check` here runs many schedules (across worker threads) and replays the first
+//! buggy one to record its trace.
 
 pub mod code;
 pub mod compile;
-pub mod confirm;
 pub mod memo;
 pub mod run;
 pub mod slots;
@@ -23,8 +19,8 @@ use crate::check::{Bug, CheckOptions, CheckReport, Status, Strategy, TraceStep, 
 use crate::diag::{Diagnostic, Location};
 use crate::lower::Lowered;
 
-/// Steps per unfair (PCT or POS) schedule when `--max-steps` isn't given, as in Snap Pea.
-/// Fair (random) schedules get ten times as many, as Snap Pea's `StepBounds` does.
+/// Steps per unfair (PCT or POS) schedule when `--max-steps` isn't given. Fair (random)
+/// schedules get ten times as many, since they take longer to reach the same depth.
 pub const MAX_STEPS: usize = 10_000;
 
 /// The seed of schedule `i`: each schedule replays on its own from `(seed, i)`.
@@ -89,7 +85,7 @@ pub struct Settings {
 
 impl Plan {
     pub fn new(code: &code::Code, test: &code::Test, opts: &CheckOptions) -> Plan {
-        // `--max-steps` is the unfair bound, as in Snap Pea; fair schedules get ten times it.
+        // `--max-steps` is the unfair bound; fair schedules get ten times it.
         let unfair_steps = opts.max_steps.unwrap_or(MAX_STEPS).max(1);
         let fair_steps = unfair_steps.saturating_mul(10);
         let fair = run::Limits {
@@ -309,7 +305,6 @@ fn check_here(lowered: &Lowered, opts: &CheckOptions) -> CheckReport {
     }
     // Replay the buggy schedule, recording its steps.
     let mut rt = plan.run(&code, test, opts.seed, found, true);
-    let decisions = rt.decisions.take().unwrap_or_default();
     let bug = rt
         .bug
         .take()
@@ -333,24 +328,17 @@ fn check_here(lowered: &Lowered, opts: &CheckOptions) -> CheckReport {
             location: loc(s.span),
         })
         .collect();
-    let mut bug = Bug {
+    let bug = Bug {
         kind: bug.kind.to_string(),
         message: bug.message,
-        // The machine's type, as Snap Pea reports it; the trace names the instance.
+        // The machine's type; the trace names the instance.
         machine: bug
             .machine
             .map(|m| m.split('(').next().unwrap_or_default().to_string()),
         state: bug.state,
         location: loc(bug.span),
         trace,
-        confirmation: None,
     };
-    if opts.confirm {
-        let fair = plan.settings(found).kind == Kind::Random;
-        bug.confirmation = Some(confirm::on_snappea(
-            lowered, opts, &test_name, &decisions, fair, &bug,
-        ));
-    }
     CheckReport {
         status: Status::Bug(Box::new(bug)),
         test_case: Some(test_name),

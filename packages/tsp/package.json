@@ -1,7 +1,7 @@
 {
   "name": "tsp",
   "version": "0.0.1",
-  "description": "Write P-semantics models in TypeScript; checked by Snap Pea",
+  "description": "TSP: write P-semantics models in TypeScript, checked by the TSP native engine",
   "license": "MIT OR Apache-2.0",
   "type": "module",
   "types": "./src/index.ts",

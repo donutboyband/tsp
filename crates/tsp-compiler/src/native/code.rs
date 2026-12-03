@@ -459,7 +459,7 @@ impl<'p> Resolver<'p> {
     }
 
     fn stmts(&self, sc: &Scope<'p>, ss: &[ir::Stmt]) -> R<Vec<S>> {
-        // Site markers only name calls in snappea's traces; spans do that here.
+        // Site markers only matter in emitted P; spans name calls here.
         ss.iter()
             .filter(|s| !matches!(s.kind, StmtKind::Site(_)))
             .map(|s| self.stmt(sc, s))

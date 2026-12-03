@@ -1,4 +1,10 @@
-# Native engine against Snap Pea
+# TSP engine: design notes and benchmarks
+
+> **History.** TSP once lowered models to P and checked them with Snap Pea, and the engine
+> was built and measured against it. TSP now uses only its own engine: Snap Pea, the
+> `--engine` and `--confirm` flags, and the comparison harnesses are gone. The numbers
+> below are the record of that work, taken with those harnesses. `native_bench` and
+> `search_bench` still measure the engine on its own.
 
 **Result:** with random schedules, the native engine (`tsp check --engine native`) costs
 **0.50× Snap Pea per schedule** (median over 8 tests; range 0.41–0.51×), after the
@@ -323,10 +329,10 @@ Checks and their
 workers run on 64 MB stacks, so the depth limit trips before the stack overflows, even
 in a debug build.
 
-## Confirming native bugs on Snap Pea
+## Confirming native bugs on Snap Pea (removed)
 
-`tsp check --engine native --confirm` replays the schedule of a bug the native engine
-finds on Snap Pea and says whether it fails the same way (`crates/tsp-compiler/src/native/confirm.rs`).
+`--confirm` (since removed, with Snap Pea) replayed the schedule of a bug the native engine
+found on Snap Pea and said whether it failed the same way. It is how the engine's semantics were cross-checked.
 The native engine records the schedule's decisions: which machine stepped and how (ran
 its start state, handled an event, made a send or create seen) and every `$` and
 `choose`. A Snap Pea scheduling strategy then steers a Snap Pea run along them. Snap Pea
@@ -337,10 +343,6 @@ choices in order. The decisions it made then replay through Snap Pea's own `Repl
 strategy, and the bug it reports is compared with the native one (kind, machine,
 message without source locations; a native index or key error matches the .NET
 exception Snap Pea reports for it).
-
-```bash
-cargo run --release --example search_bench -- confirm --seeds 5 --cap 5000
-```
 
 Over the corpus and the hard bugs (5 seeds each, native `auto`), the first run confirmed
 44 of 75 bugs. The misses were three semantic gaps and two reporting ones, all now fixed:

@@ -705,7 +705,7 @@ fn icmp(op: BinOp, l: i64, r: i64) -> bool {
     }
 }
 
-/// A comparison, as P makes it. Two floats compare by IEEE rules, as in Snap Pea: `-0.0`
+/// A comparison, as P makes it. Two floats compare by IEEE rules: `-0.0`
 /// equals `0.0`, and NaN is unequal and unordered to everything, itself included. Other
 /// values use [`Value`]'s total order.
 #[inline(always)]

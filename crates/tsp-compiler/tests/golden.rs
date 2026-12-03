@@ -66,14 +66,6 @@ fn lower_goldens() {
             ));
             continue;
         };
-        // The generated P must also compile in snappea.
-        if let Err(d) = tsp_compiler::check::compile_p(&l) {
-            failures.push(format!(
-                "{}: generated P is rejected: {:?}",
-                case.display(),
-                d
-            ));
-        }
         if let Err(e) = golden(&case.with_extension("p"), &l.p_source) {
             failures.push(e);
         }

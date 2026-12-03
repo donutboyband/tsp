@@ -4,7 +4,7 @@
 //! A step runs one machine until its next scheduling point, as in P. A machine handles
 //! one dequeued event per step (with any events it raises and the states it enters); each
 //! `send` or `create` it makes is a scheduling point, so they wait in its outbox and take
-//! one later step each. As in Snap Pea, the specs see a send a step before it is queued,
+//! one later step each. As in P, the specs see a send a step before it is queued,
 //! when the machine reaches it. An `announce` is not a scheduling point: the specs see it
 //! in the same step as whatever came before it.
 
@@ -285,35 +285,6 @@ pub struct Runtime<'c> {
     /// Work done in the current step, and the actor taking it.
     work: u32,
     stepping: Actor,
-    /// The schedule's decisions, when recorded (see [`Decision`]).
-    pub decisions: Option<Vec<Decision>>,
-}
-
-/// One decision of a schedule, recorded to replay it on Snap Pea (`native::confirm`).
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum Decision {
-    /// Machine `machine` (an index) took a step.
-    Step { machine: usize, kind: StepKind },
-    /// A `$`, made by `machine` (`None`: before any machine ran, in a spec's start).
-    Bool { machine: Option<usize>, value: bool },
-    /// A `choose`: the number, or the element's index in the collection.
-    Int {
-        machine: Option<usize>,
-        value: usize,
-    },
-}
-
-/// What a step did.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum StepKind {
-    /// Ran the start state's entry.
-    Start,
-    /// Dequeued an event and handled it.
-    Dequeue,
-    /// Made a send to this machine (an index) seen.
-    Send(usize),
-    /// Made the creation of this machine (an index) seen.
-    Create(usize),
 }
 
 /// Bodies running one inside another before the engine stops the recursion.
@@ -322,7 +293,7 @@ const MAX_DEPTH: u32 = 1_000;
 /// Work one step may do before the engine stops it as endless: a step that never reaches
 /// a scheduling point would hang the checker, and one that grows a collection as it goes
 /// would use up memory. A unit is a loop iteration, a call, a transition or a send,
-/// announce or create; Snap Pea's bound is 20,000,000 of its finer-grained instructions.
+/// announce or create.
 pub const MAX_WORK: u32 = 1_000_000;
 
 impl<'c> Runtime<'c> {
@@ -346,13 +317,12 @@ impl<'c> Runtime<'c> {
             depth: 0,
             work: 0,
             stepping: Actor::Pure,
-            decisions: trace.then(Vec::new),
         }
     }
 
     /// Schedules with PCT instead of uniformly at random: `depth` priority change points
     /// among the first `length` steps.
-    /// Skews this schedule's random choices, as Snap Pea's portfolio does: toward the low
+    /// Skews this schedule's random choices: toward the low
     /// values of every `choose(n)` and `true` for `$`, or the reverse. Every value stays
     /// possible, but a schedule can be full of injected faults or free of them, and a
     /// timer can go a long time without firing.
@@ -364,29 +334,10 @@ impl<'c> Runtime<'c> {
     /// A random bool, skewed if the schedule is: a low skew makes it `false` once in
     /// `odds`, a high one `true` once in `odds`.
     pub(super) fn choose_bool(&mut self) -> bool {
-        let value = match self.skew {
+        match self.skew {
             None => self.rng.below(2) == 1,
             Some(s) if s.high => self.rng.below(s.odds) == 0,
             Some(s) => self.rng.below(s.odds) != 0,
-        };
-        let machine = self.stepping_machine();
-        self.decide(|| Decision::Bool { machine, value });
-        value
-    }
-
-    /// The machine taking the current step, if any.
-    fn stepping_machine(&self) -> Option<usize> {
-        match self.stepping {
-            Actor::Machine(m) => Some(m),
-            _ => None,
-        }
-    }
-
-    /// Records a decision, if they are being recorded.
-    #[inline(always)]
-    fn decide(&mut self, d: impl FnOnce() -> Decision) {
-        if let Some(ds) = &mut self.decisions {
-            ds.push(d());
         }
     }
 
@@ -692,8 +643,6 @@ impl<'c> Runtime<'c> {
             return Err(self.error(a, sp, "choose from nothing (an empty collection or 0)"));
         }
         let i = self.choose_below(n);
-        let machine = self.stepping_machine();
-        self.decide(|| Decision::Int { machine, value: i });
         Ok(match v {
             Value::Int(_) => Value::Int(i as i64),
             Value::Seq(s) => s[i].clone(),
@@ -1013,7 +962,7 @@ impl<'c> Runtime<'c> {
                 let (d, s) = self.state_of(a).expect("an actor with a state");
                 let code = self.code;
                 let span = Some(code.machines[d as usize].states[s as usize].span);
-                // Snap Pea's wording; the report gives the state.
+                // P's wording; the report gives the state.
                 let msg = format!(
                     "{} received event '{}' that cannot be handled.",
                     self.actor_name(a).unwrap_or_default(),
@@ -1200,7 +1149,7 @@ impl<'c> Runtime<'c> {
 
     /// Runs machine `m` to its next scheduling point.
     ///
-    /// As in Snap Pea, the specs see a send when the machine reaches it, a step before the
+    /// As in P, the specs see a send when the machine reaches it, a step before the
     /// event is queued: the first send of a handler in the step that ran the handler, and
     /// each later one in the step that made the action before it seen.
     fn step(&mut self, m: usize) -> R<()> {
@@ -1225,12 +1174,6 @@ impl<'c> Runtime<'c> {
     fn step_to_point(&mut self, m: usize) -> R<()> {
         let a = Actor::Machine(m);
         if let Some(action) = self.machines[m].outbox.pop_front() {
-            let kind = match &action {
-                Action::Send { target, .. } => StepKind::Send(*target as usize - 1),
-                Action::Create(id) => StepKind::Create(*id as usize - 1),
-                Action::Announce { .. } => unreachable!("announces go with the action before them"),
-            };
-            self.decide(|| Decision::Step { machine: m, kind });
             self.deliver(m, action)?;
             // Announces aren't scheduling points: they go with the action before them.
             while matches!(
@@ -1243,20 +1186,12 @@ impl<'c> Runtime<'c> {
             return Ok(());
         }
         if let Some(payload) = self.machines[m].start.take() {
-            self.decide(|| Decision::Step {
-                machine: m,
-                kind: StepKind::Start,
-            });
             let s = self.machines[m].state;
             return self.enter(a, s, payload);
         }
         let Some(ev) = self.dequeue(m) else {
             return Ok(());
         };
-        self.decide(|| Decision::Step {
-            machine: m,
-            kind: StepKind::Dequeue,
-        });
         let span = match self.handler_at(a, ev.id) {
             Some(Handler::Do(b)) => Some(b.span),
             _ => None,

@@ -95,7 +95,7 @@ impl Ty {
     }
 }
 
-/// P reserved words, from snappea-syntax's lexer (`TokenKind::keyword`, 0.3.0). A model
+/// P reserved words, so the emitted P stays valid. A model
 /// name that is one is rejected (declarations) or renamed (vars and locals).
 pub const P_KEYWORDS: &[&str] = &[
     "Lemma",
