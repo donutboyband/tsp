@@ -1,8 +1,8 @@
 // Port of the P tutorial "3_EspressoMachine" (https://github.com/p-org/P, Tutorial/3_EspressoMachine).
 // Copyright (c) 2015 P Developers, MIT License (see LICENSE-P.txt). Changes from upstream:
-// - WaitForUser and WaitForCoffeeMakerToBeReady (functions that receive) are inlined:
-//   TSP's ctx helpers can't receive.
 // - PerformOperationOnCoffeeMaker is a ctx helper shared by both users.
+// - WaitForCoffeeMakerToBeReady returns whether the machine is ready, and its caller
+//   halts if not: a ctx helper can't halt.
 // - Events whose payload was a bare value carry an object.
 // Upstream's results, which `tests/tutorials.rs` checks: tcSaneUserUsingCoffeeMachine and
 // tcCrazyUserUsingCoffeeMachine pass.
@@ -85,6 +85,15 @@ export const EspressoCoffeeMaker = machine(E)({
 
 // ---- Control panel --------------------------------------------------------------------
 
+// Upstream's WaitForUser.
+function waitForUser(ctx: MachineCtx<typeof E, { currentUser: MachineId | null }, string>) {
+  ctx.receive({
+    eCoffeeMachineUser: (e) => {
+      ctx.update({ currentUser: e.user });
+    },
+  });
+}
+
 // Turns the user's button presses into coffee maker requests, and reports back.
 export const CoffeeMakerControlPanel = machine(E)({
   vars: {
@@ -97,12 +106,7 @@ export const CoffeeMakerControlPanel = machine(E)({
     Init: {
       entry: (ctx) => {
         ctx.update({ coffeeMaker: ctx.new(EspressoCoffeeMaker, { controller: ctx.self }) });
-        // WaitForUser
-        ctx.receive({
-          eCoffeeMachineUser: (e) => {
-            ctx.update({ currentUser: e.user });
-          },
-        });
+        waitForUser(ctx);
         ctx.goto("WarmUpCoffeeMaker");
       },
     },
@@ -290,6 +294,19 @@ function performOperationOnCoffeeMaker(
   }
 }
 
+// Upstream's WaitForCoffeeMakerToBeReady. Upstream halts on an error inside it; a TSP
+// helper can't halt, so it says whether the machine is ready and the caller halts.
+function waitForCoffeeMakerToBeReady(ctx: MachineCtx<typeof E, {}, string>): boolean {
+  let ready = false;
+  ctx.receive({
+    eCoffeeMakerReady: () => {
+      ready = true;
+    },
+    eCoffeeMakerError: () => {},
+  });
+  return ready;
+}
+
 // Makes two cups, resetting the machine after an error, then clears the grounds.
 export const SaneUser = machine(E)({
   vars: { coffeeMakerPanel: null as MachineId | null, cups: 2 },
@@ -304,13 +321,10 @@ export const SaneUser = machine(E)({
     LetsMakeCoffee: {
       entry: (ctx) => {
         while (ctx.vars.cups > 0) {
-          // WaitForCoffeeMakerToBeReady
-          ctx.receive({
-            eCoffeeMakerReady: () => {},
-            eCoffeeMakerError: () => {
-              ctx.halt();
-            },
-          });
+          const ready = waitForCoffeeMakerToBeReady(ctx);
+          if (!ready) {
+            ctx.halt();
+          }
           performOperationOnCoffeeMaker(ctx, ctx.vars.coffeeMakerPanel!, "CM_PressEspressoButton");
           ctx.receive({
             eEspressoCompleted: () => {

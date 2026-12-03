@@ -54,7 +54,9 @@ a `receive` ends in `Suspend(i)`; each case becomes a block that runs the case a
 to a block holding the rest. An `if`, `while` or `for…of` with a `receive` inside is
 rebuilt from blocks (a loop gets a head block that tests the condition; `break` and
 `continue` become jumps; `for…of` walks a copy of the collection by index). All blocks
-share the body's frame, so locals survive the wait. Bodies without a `receive` are left
+share the body's frame, so locals survive the wait. A call to a ctx helper that waits
+(`ir::waiting_funs`) is inlined first: its params and locals get fresh names, and each
+`return` stores the result and jumps to the code after the call. Bodies without a `receive` are left
 as they are. `p.rs` never sees the split: it prints P's own `receive`, and gives names P
 reserves a `tsp_` prefix (`ty::p_ident`) and union members P can't share an
 `<Union>_<member>` name.

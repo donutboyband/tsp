@@ -112,6 +112,7 @@ pub fn lower(file: &str, src: &str) -> LowerOutput {
         // A call that failed to lower isn't recorded, so its helper would look unused.
         if m.diags.borrow().is_empty() {
             m.check_unused_ctx_fns();
+            m.check_waiting_calls();
         }
     }
     let mut diagnostics = m.diags.take();
@@ -267,6 +268,8 @@ struct Module<'a> {
     state_aliases: HashSet<String>,
     /// Module-level consts other than model declarations, inlined where they're used.
     consts: HashMap<String, ConstDecl<'a>>,
+    /// Consts that list machines or specs (`const SPECS = [Safety, Progress]`), for tests.
+    name_lists: HashMap<String, &'a Expression<'a>>,
     /// Fields passed to `ctx.new(M, {...})`, per machine: the first call's fields and span.
     init_fields: RefCell<HashMap<String, (Vec<String>, TsSpan)>>,
     /// Enums whose values are printed (templates, console.log): each gets a name function.
@@ -352,6 +355,7 @@ impl<'a> Module<'a> {
             forced_sites: RefCell::new(HashSet::new()),
             state_aliases: HashSet::new(),
             consts: HashMap::new(),
+            name_lists: HashMap::new(),
             init_fields: RefCell::new(HashMap::new()),
             printed_enums: RefCell::new(Default::default()),
             sites: RefCell::new(HashMap::new()),
@@ -403,6 +407,42 @@ impl<'a> Module<'a> {
                 None
             }
             TSType::TSParenthesizedType(p) => self.resolve(&p.type_annotation, hint),
+            // `A & B` of object types: one object type with the fields of both.
+            TSType::TSIntersectionType(it) => {
+                let mut fields: Vec<(String, Ty)> = Vec::new();
+                for t in &it.types {
+                    match self.resolve(t, hint)? {
+                        Ty::Tuple(fs) => {
+                            for (n, ty) in fs {
+                                match fields.iter().find(|(x, _)| *x == n) {
+                                    Some((_, old)) if *old != ty => {
+                                        self.err(Diagnostic::error(
+                                            "tsp/type",
+                                            span,
+                                            format!("both sides of this `&` have a field `{n}`, with different types"),
+                                        ));
+                                        return None;
+                                    }
+                                    Some(_) => {}
+                                    None => fields.push((n, ty)),
+                                }
+                            }
+                        }
+                        _ => {
+                            self.err(
+                                Diagnostic::error(
+                                    "tsp/type",
+                                    t.span(),
+                                    "only object types can be combined with `&`",
+                                )
+                                .help("write `{ a: number } & { b: string }`, or one object type"),
+                            );
+                            return None;
+                        }
+                    }
+                }
+                Some(Ty::Tuple(fields))
+            }
             TSType::TSTypeLiteral(lit) => {
                 let mut fields = Vec::new();
                 for m in &lit.members {
@@ -753,6 +793,25 @@ impl<'a> Module<'a> {
                 let _ = self.resolve(&a.type_annotation, a.id.name.as_str());
             }
         }
+        // Model declarations and const initializers by name, to tell lists of machines or
+        // specs from other consts.
+        let mut models = HashSet::new();
+        let mut inits = HashMap::new();
+        for (d, _) in &decls {
+            if let Declaration::VariableDeclaration(v) = d {
+                for decl in &v.declarations {
+                    if let (BindingPattern::BindingIdentifier(id), Some(init)) =
+                        (&decl.id, &decl.init)
+                    {
+                        if is_model_decl(init) {
+                            models.insert(id.name.as_str());
+                        } else if v.kind == VariableDeclarationKind::Const {
+                            inits.insert(id.name.as_str(), init);
+                        }
+                    }
+                }
+            }
+        }
         // Globals that locals must not shadow, and the consts (before any declaration
         // that uses one).
         for (d, _) in &decls {
@@ -764,7 +823,9 @@ impl<'a> Module<'a> {
                             if let (Some(init), VariableDeclarationKind::Const, false) =
                                 (&decl.init, v.kind, v.declare)
                             {
-                                if !is_model_decl(init) {
+                                if is_name_list(init, &models, &inits, 0) {
+                                    self.name_lists.insert(id.name.as_str().to_string(), init);
+                                } else if !is_model_decl(init) {
                                     self.consts.insert(
                                         id.name.as_str().to_string(),
                                         ConstDecl {
@@ -1065,6 +1126,40 @@ impl<'a> Module<'a> {
         }
     }
 
+    /// A test's list of machines or specs: an array of names, which may spread or be a
+    /// const list of them (`assert: [...SAFETY, Progress]`, `assert: SPECS`).
+    fn names(&self, e: &Expression, depth: usize) -> Option<Vec<(String, TsSpan)>> {
+        let list = |n: &str| {
+            (depth < 32)
+                .then(|| self.name_lists.get(n))
+                .flatten()
+                .and_then(|l| self.names(l, depth + 1))
+        };
+        match strip_parens(e) {
+            Expression::ArrayExpression(a) => {
+                let mut out = Vec::new();
+                for el in &a.elements {
+                    match el {
+                        ArrayExpressionElement::SpreadElement(sp) => {
+                            out.extend(list(ident_name(&sp.argument)?)?);
+                        }
+                        el => {
+                            let x = el.as_expression()?;
+                            let n = ident_name(x)?;
+                            if self.name_lists.contains_key(n) {
+                                return None;
+                            }
+                            out.push((n.to_string(), x.span().into()));
+                        }
+                    }
+                }
+                Some(out)
+            }
+            Expression::Identifier(id) => list(id.name.as_str()),
+            _ => None,
+        }
+    }
+
     fn collect_test(&mut self, name: String, span: TsSpan, c: &'a CallExpression<'a>) {
         let Some(Expression::ObjectExpression(obj)) =
             c.arguments.first().and_then(arg_expr).map(strip_parens)
@@ -1089,20 +1184,7 @@ impl<'a> Module<'a> {
                 continue;
             };
             let key = key_name(&p.key).unwrap_or_default();
-            let names = |e: &Expression| -> Option<Vec<(String, TsSpan)>> {
-                match strip_parens(e) {
-                    Expression::ArrayExpression(a) => a
-                        .elements
-                        .iter()
-                        .map(|el| {
-                            el.as_expression().and_then(|x| {
-                                ident_name(x).map(|n| (n.to_string(), x.span().into()))
-                            })
-                        })
-                        .collect(),
-                    _ => None,
-                }
-            };
+            let names = |e: &Expression| self.names(e, 0);
             match key.as_str() {
                 "main" => match ident_name(&p.value) {
                     Some(n) => main = Some((n.to_string(), p.value.span().into())),
@@ -1748,6 +1830,47 @@ impl<'a> Module<'a> {
         }
     }
 
+    /// Calls to ctx helpers that wait (they `receive`, or call a helper that does) must be
+    /// where a `receive` could be: a statement or the whole value of a const, let or
+    /// assignment, in an entry, an event handler or another waiting helper. And a waiting
+    /// helper can't recurse: it is inlined where it is called.
+    fn check_waiting_calls(&self) {
+        let prog = self.program();
+        for m in prog.machines.iter().filter(|m| !m.is_spec) {
+            let waits = ir::waiting_funs(&m.funs);
+            if waits.is_empty() {
+                continue;
+            }
+            for f in m.funs.iter().filter(|f| waits.contains(&f.name)) {
+                if reaches(&m.funs, &waits, &f.name, &f.name) {
+                    self.err(
+                        Diagnostic::error(
+                            "tsp/receive",
+                            f.span,
+                            format!(
+                                "`{}` waits for an event (ctx.receive) and calls itself",
+                                f.name
+                            ),
+                        )
+                        .help("a helper that waits can't recurse; use a loop"),
+                    );
+                }
+                waiting_calls_ok(self, &f.body.stmts, &waits, false, f.span);
+            }
+            let handlers = m.init.iter().chain(
+                m.states
+                    .iter()
+                    .flat_map(|s| s.entry.iter().chain(s.on.iter().map(|(_, h)| h))),
+            );
+            for h in handlers {
+                waiting_calls_ok(self, &h.body.stmts, &waits, false, h.span);
+            }
+            for h in m.states.iter().filter_map(|s| s.exit.as_ref()) {
+                waiting_calls_ok(self, &h.body.stmts, &waits, true, h.span);
+            }
+        }
+    }
+
     /// A function that takes a ctx must be a handler of some state or called by one.
     fn check_unused_ctx_fns(&self) {
         let called: HashSet<String> = self
@@ -2375,6 +2498,114 @@ impl<'a> Module<'a> {
 
 /// Whether a module const's initializer declares part of the model (`events`, `test`,
 /// `machine(E)(...)`, `spec(E)(...)`) rather than a value.
+/// Whether helper `from` calls `to`, directly or through other helpers in `waits`.
+fn reaches(funs: &[ir::Fun], waits: &HashSet<String>, from: &str, to: &str) -> bool {
+    let mut seen = HashSet::new();
+    let mut todo = vec![from.to_string()];
+    while let Some(f) = todo.pop() {
+        let Some(fun) = funs.iter().find(|x| x.name == f) else {
+            continue;
+        };
+        let mut callees = Vec::new();
+        calls_in(&fun.body.stmts, waits, &mut callees);
+        for c in callees {
+            if c == to {
+                return true;
+            }
+            if seen.insert(c.clone()) {
+                todo.push(c);
+            }
+        }
+    }
+    false
+}
+
+/// The helpers in `waits` that `stmts` call, at any depth.
+fn calls_in(stmts: &[ir::Stmt], waits: &HashSet<String>, out: &mut Vec<String>) {
+    for s in stmts {
+        for e in s.exprs() {
+            collect_calls(e, waits, out);
+        }
+        for b in s.blocks() {
+            calls_in(b, waits, out);
+        }
+    }
+}
+
+fn collect_calls(e: &ir::Expr, waits: &HashSet<String>, out: &mut Vec<String>) {
+    if let ir::Expr::Call(f, _) = e {
+        if waits.contains(f) {
+            out.push(f.clone());
+        }
+    }
+    for c in e.children() {
+        collect_calls(c, waits, out);
+    }
+}
+
+/// Reports calls to waiting helpers in `stmts` that aren't where a `receive` could be;
+/// in an exit handler (`exit`), any call.
+fn waiting_calls_ok(
+    m: &Module<'_>,
+    stmts: &[ir::Stmt],
+    waits: &HashSet<String>,
+    exit: bool,
+    span: TsSpan,
+) {
+    for s in stmts {
+        let mut calls = Vec::new();
+        for e in s.exprs() {
+            collect_calls(e, waits, &mut calls);
+        }
+        let allowed = usize::from(!exit && s.waiting_call(waits).is_some());
+        if calls.len() > allowed {
+            let f = &calls[0];
+            let at = s.span.unwrap_or(span);
+            m.err(if exit {
+                Diagnostic::error(
+                    "tsp/receive",
+                    at,
+                    format!("an exit handler can't call `{f}`: it waits for an event (ctx.receive)"),
+                )
+                .help("an exit handler runs while the machine changes state, so it can't wait")
+            } else {
+                Diagnostic::error(
+                    "tsp/receive",
+                    at,
+                    format!("`{f}` waits for an event (ctx.receive), so its call can't be part of an expression"),
+                )
+                .help("call it as a statement, or as the whole value of a const, let or assignment: `const r = f(ctx)`")
+            });
+        }
+        for b in s.blocks() {
+            waiting_calls_ok(m, b, waits, exit, span);
+        }
+    }
+}
+
+/// Whether `e` lists machines or specs: an array of model names and spreads of such lists.
+fn is_name_list(
+    e: &Expression,
+    models: &HashSet<&str>,
+    inits: &HashMap<&str, &Expression>,
+    depth: usize,
+) -> bool {
+    let Expression::ArrayExpression(a) = strip_parens(e) else {
+        return false;
+    };
+    depth < 32
+        && !a.elements.is_empty()
+        && a.elements.iter().all(|el| match el {
+            ArrayExpressionElement::SpreadElement(sp) => ident_name(&sp.argument)
+                .and_then(|n| inits.get(n))
+                .is_some_and(|l| is_name_list(l, models, inits, depth + 1)),
+            el => el
+                .as_expression()
+                .and_then(ident_name)
+                .is_some_and(|n| models.contains(n)),
+        })
+}
+
 fn is_model_decl(e: &Expression) -> bool {
     let Expression::CallExpression(c) = strip_parens(e) else {
         return false;
@@ -3569,7 +3800,7 @@ impl<'m, 'a> FnCx<'m, 'a> {
         let why = if self.is_spec() {
             "a spec observes events as they happen, so it can't wait for one"
         } else if self.in_helper {
-            "a ctx helper is a P function, which can't wait; receive in the handler that calls it"
+            return true;
         } else if self.in_exit {
             "an exit handler runs while the machine changes state, so it can't wait"
         } else if self.state.is_none() {

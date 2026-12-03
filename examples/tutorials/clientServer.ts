@@ -1,7 +1,5 @@
 // Port of the P tutorial "1_ClientServer" (https://github.com/p-org/P, Tutorial/1_ClientServer).
 // Copyright (c) 2015 P Developers, MIT License (see LICENSE-P.txt). Changes from upstream:
-// - `ReadBankBalance` (a function that sends and receives) is inlined in BankServer's
-//   handler: TSP's ctx helpers can't receive.
 // - The `AbstractBankServer -> BankServer` module swap is a driver that creates the
 //   abstract server.
 // - Upstream's "Hint 3" is applied: each client makes at most four withdrawals, so request
@@ -127,6 +125,17 @@ export const Database = machine(E)({
   },
 });
 
+// Upstream's database helpers. ReadBankBalance waits for the reply with `receive`.
+function readBankBalance(ctx: MachineCtx<typeof E, {}, string>, database: MachineId, accountId: number): number {
+  ctx.send(database, "eReadQuery", { accountId });
+  const resp = ctx.receive("eReadQueryResp");
+  return resp.balance;
+}
+
+function updateBankBalance(ctx: MachineCtx<typeof E, {}, string>, database: MachineId, accountId: number, balance: number) {
+  ctx.send(database, "eUpdateQuery", { accountId, balance });
+}
+
 // Uses a database to store balances. A withdrawal reads the balance, then updates it.
 export const BankServer = machine(E)({
   vars: {
@@ -145,15 +154,9 @@ export const BankServer = machine(E)({
     WaitForWithdrawRequests: {
       on: {
         eWithDrawReq: (ctx, wReq) => {
-          // ReadBankBalance
-          ctx.send(ctx.vars.database!, "eReadQuery", { accountId: wReq.accountId });
-          const resp = ctx.receive("eReadQueryResp");
-          const currentBalance = resp.balance;
+          const currentBalance = readBankBalance(ctx, ctx.vars.database!, wReq.accountId);
           if (currentBalance - wReq.amount >= 10) {
-            ctx.send(ctx.vars.database!, "eUpdateQuery", {
-              accountId: wReq.accountId,
-              balance: currentBalance - wReq.amount,
-            });
+            updateBankBalance(ctx, ctx.vars.database!, wReq.accountId, currentBalance - wReq.amount);
             ctx.send(wReq.source, "eWithDrawResp", {
               status: "WITHDRAW_SUCCESS",
               accountId: wReq.accountId,

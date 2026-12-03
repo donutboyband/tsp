@@ -580,7 +580,8 @@ impl<'p> Resolver<'p> {
                 _ => None,
             }
         };
-        let split = super::split::split(b, &ty_of);
+        let funs = machine.map_or(&[][..], |m| &m.funs[..]);
+        let split = super::split::split(b, funs, &ty_of);
         let b = &split;
         let mut slots = HashMap::new();
         let mut init = Vec::new();

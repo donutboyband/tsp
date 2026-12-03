@@ -44,17 +44,33 @@ export interface SpecDef<M extends EventMap = any> {
   readonly [specBrand]?: M;
 }
 
+/**
+ * A collection as handlers see it: read-only, since it changes only through the helpers
+ * (`add`, `put`, ...) and `update`. So `vars: { seen: new Set<number>() }` needs no cast.
+ */
+export type Frozen<T> =
+  T extends ReadonlyMap<infer K, infer W>
+    ? ReadonlyMap<K, W>
+    : T extends ReadonlySet<infer U>
+      ? ReadonlySet<U>
+      : T extends ReadonlyArray<infer U>
+        ? ReadonlyArray<U>
+        : T;
+
+/** Machine or spec variables as handlers see them. */
+export type FrozenVars<V> = { readonly [K in keyof V]: Frozen<V[K]> };
+
 /** Operations every handler can use. */
 interface BaseCtx<M extends EventMap, V, S extends string> {
   /** Machine variables. Read them here; change them with `update`. */
-  readonly vars: Readonly<V>;
+  readonly vars: FrozenVars<V>;
   /**
    * Leaves this handler and moves to another state (P `goto`). Like `return`, nothing after
    * it runs, so code after `ctx.goto(...)` is unreachable.
    */
   goto(state: S): never;
   /** Replaces some machine variables (P assignment). */
-  update(patch: Partial<V>): void;
+  update(patch: Partial<FrozenVars<V>>): void;
   /** Fails the check with `message` when `cond` is false (P `assert`). */
   assert(cond: boolean, message?: string): void;
 }
@@ -93,7 +109,7 @@ export interface Ctx<M extends EventMap, V, S extends string> extends BaseCtx<M,
   announce<K extends EventName<M>>(event: K, ...payload: PayloadArgs<M, K>): void;
   /** Creates a machine (P `new`). `init` sets some of its variables before it starts. */
   // A property, not a method: `new(...)` in an interface would declare a construct signature.
-  readonly new: <IV>(machine: MachineDef<any, IV, any>, init?: Partial<IV>) => MachineId;
+  readonly new: <IV>(machine: MachineDef<any, IV, any>, init?: Partial<FrozenVars<IV>>) => MachineId;
   /** A nondeterministic boolean (P `$`). The checker explores both values. */
   chooseBool(): boolean;
   /** A nondeterministic integer in [0, n) (P `choose(n)`). */

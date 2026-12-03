@@ -1,0 +1,12 @@
+invalid/receive_helpers.ts:14:1: error[tsp/receive]: `again` waits for an event (ctx.receive) and calls itself
+14 | function again(ctx: Ctx, k: number) {
+   | ^
+  help: a helper that waits can't recurse; use a loop
+invalid/receive_helpers.ts:26:15: error[tsp/receive]: `ask` waits for an event (ctx.receive), so its call can't be part of an expression
+26 |         const n = ask(ctx) + 1;
+   |               ^^^^^^^^^^^^^^^^
+  help: call it as a statement, or as the whole value of a const, let or assignment: `const r = f(ctx)`
+invalid/receive_helpers.ts:30:9: error[tsp/receive]: an exit handler can't call `ask`: it waits for an event (ctx.receive)
+30 |         ask(ctx);
+   |         ^^^^^^^^^
+  help: an exit handler runs while the machine changes state, so it can't wait

@@ -37,7 +37,7 @@ not proof: "no bugs in 10,000 schedules" is strong evidence, not a guarantee.
 | `machine(E)({ vars, initial, states })` | `machine` | `vars` gives initial values (and the types). |
 | `states: { S: { entry, exit, on, ignore, defer, waiting } }` | `state S { entry; exit; on e do; ignore; defer }` | `on` maps event names to `(ctx, payload) => void`. `waiting: true` marks a state as a wait: a run that ends there is a deadlock. |
 | `spec(E)({ observes, vars, initial, states })` | `spec ... observes` | States may be `hot: true` (must leave) or `cold: true`. |
-| `export const tcX = test({ main, machines, assert })` | `test tcX [main=...]: assert ... in (union ...)` | The export name is the test name. `machines` lists every machine the test can create. |
+| `export const tcX = test({ main, machines, assert })` | `test tcX [main=...]: assert ... in (union ...)` | The export name is the test name. `machines` lists every machine the test can create. Either list may be a module const (`const SPECS = [Safety, Progress]`) or spread one (`assert: [...SPECS, Extra]`). |
 
 ### `ctx` in a machine handler
 
@@ -76,7 +76,14 @@ exit and entry don't run. It works anywhere in a state's entry or event handler:
 whole value of a `const`, `let` or assignment (`const r = ctx.receive("Reply")`); with
 several events, pass an object of cases. A `return` inside a case isn't allowed, since in
 P it would end the whole handler; a `goto` in a case ends the handler as anywhere else.
-Exit handlers, ctx helpers and specs can't receive.
+Exit handlers and specs can't receive.
+
+A ctx helper can receive too, like a P function, so a request-and-reply exchange can be
+written once: `function ask(ctx, to): number { ctx.send(to, "Req", ...); const r =
+ctx.receive("Resp"); return r.v; }`. A helper that waits, or calls one that does, is
+called like `ctx.receive` itself: as a statement or as the whole value of a `const`, `let`
+or assignment, from an entry, an event handler or another such helper, not from an exit
+handler. It can't call itself (use a loop).
 
 If a run ends, with no machine able to run, while a machine is waiting in a `receive`,
 that's a **deadlock** bug: the reply never came. A state marked `waiting: true` counts the
@@ -126,8 +133,12 @@ when its type can't be read from the value.
 **Shared vars:** `vars` may name a module const that holds an object, spread one
 (`vars: { ...COMMON, extra: 0 }`), or call a helper function that returns one, so
 machines with the same vars declare them once. A var's type comes from
-`machine(E)<Vars, States>(...)` if given, else from its initial value (`as` where that
-isn't enough, e.g. `[] as ReadonlyArray<number>`).
+`machine(E)<Vars, States>(...)` (or `spec(E)<Vars, States>(...)`) if given, else from its
+initial value. `Vars` may be an object type or an intersection of them (`Common & Own`).
+Inferred collections need no cast: handlers see `new Set<number>()` as a
+`ReadonlySet<number>`, so `ctx.update({ s: add(ctx.vars.s, 1) })` type-checks. Use `as`
+only where the value says too little, e.g. `[] as ReadonlyArray<number>` or
+`null as MachineId | null`.
 
 **Named handlers** are module-level functions used as a state's handler, typed with
 `MachineCtx<typeof E, Vars, States>` and `Payload<typeof E, "Ev">`. **Ctx helpers** are

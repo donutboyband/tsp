@@ -9,6 +9,8 @@
 //! side-effect free except `Call` (helpers may send and update vars), `New` and the
 //! nondeterministic `Nondet`/`Choose`.
 
+use std::collections::HashSet;
+
 use crate::diag::TsSpan;
 use crate::ty::Ty;
 
@@ -345,6 +347,185 @@ impl Stmt {
                 }
             }
             _ => {}
+        }
+    }
+}
+
+impl Expr {
+    /// The expressions directly inside this one.
+    pub fn children(&self) -> Vec<&Expr> {
+        match self {
+            Expr::Choose(a)
+            | Expr::Field(a, _)
+            | Expr::Unary(_, a)
+            | Expr::Paren(a)
+            | Expr::Size(a)
+            | Expr::Keys(a)
+            | Expr::Values(a)
+            | Expr::EnumName(_, a) => vec![a],
+            Expr::Index(a, b) | Expr::Binary(_, a, b) | Expr::In(a, b) => vec![a, b],
+            Expr::Tuple(fs) => fs.iter().map(|(_, e)| e).collect(),
+            Expr::Format(_, xs) | Expr::Call(_, xs) => xs.iter().collect(),
+            Expr::New(_, a) => a.iter().map(|a| &**a).collect(),
+            _ => Vec::new(),
+        }
+    }
+
+    /// Applies `f` to this expression and every expression inside it, outermost first.
+    pub fn walk_mut(&mut self, f: &mut dyn FnMut(&mut Expr)) {
+        f(self);
+        match self {
+            Expr::Choose(a)
+            | Expr::Field(a, _)
+            | Expr::Unary(_, a)
+            | Expr::Paren(a)
+            | Expr::Size(a)
+            | Expr::Keys(a)
+            | Expr::Values(a)
+            | Expr::EnumName(_, a) => a.walk_mut(f),
+            Expr::Index(a, b) | Expr::Binary(_, a, b) | Expr::In(a, b) => {
+                a.walk_mut(f);
+                b.walk_mut(f);
+            }
+            Expr::Tuple(fs) => fs.iter_mut().for_each(|(_, e)| e.walk_mut(f)),
+            Expr::Format(_, xs) | Expr::Call(_, xs) => xs.iter_mut().for_each(|e| e.walk_mut(f)),
+            Expr::New(_, Some(a)) => a.walk_mut(f),
+            _ => {}
+        }
+    }
+
+    /// Whether `f` holds for this expression or any inside it.
+    pub fn any(&self, f: &dyn Fn(&Expr) -> bool) -> bool {
+        f(self) || self.children().into_iter().any(|c| c.any(f))
+    }
+}
+
+impl Stmt {
+    /// The statement lists nested in this one.
+    pub fn blocks(&self) -> Vec<&[Stmt]> {
+        match &self.kind {
+            StmtKind::If { arms, els } => arms
+                .iter()
+                .map(|a| a.body.as_slice())
+                .chain(els.iter().map(|(b, _)| b.as_slice()))
+                .collect(),
+            StmtKind::While(_, b) | StmtKind::Foreach(_, _, b) => vec![b],
+            StmtKind::Receive(cases) => cases.iter().map(|c| c.body.as_slice()).collect(),
+            _ => Vec::new(),
+        }
+    }
+
+    /// The expressions directly in this statement (not in its nested statement lists).
+    pub fn exprs(&self) -> Vec<&Expr> {
+        match &self.kind {
+            StmtKind::Assign(a, b) | StmtKind::Add(a, b) | StmtKind::Remove(a, b) => vec![a, b],
+            StmtKind::Insert(a, b, c) => vec![a, b, c],
+            StmtKind::If { arms, .. } => arms.iter().map(|a| &a.cond).collect(),
+            StmtKind::While(c, _) | StmtKind::BreakUnless(c) | StmtKind::Foreach(_, c, _) => {
+                vec![c]
+            }
+            StmtKind::Send {
+                target, payload, ..
+            } => std::iter::once(target).chain(payload).collect(),
+            StmtKind::Raise { payload, .. } | StmtKind::Announce { payload, .. } => {
+                payload.iter().collect()
+            }
+            StmtKind::Return(e) => e.iter().collect(),
+            StmtKind::Assert(a, b) => std::iter::once(a).chain(b).collect(),
+            StmtKind::Print(e) | StmtKind::Expr(e) => vec![e],
+            _ => Vec::new(),
+        }
+    }
+
+    /// Applies `f` to every expression in this statement and the statements nested in
+    /// it, and renames the locals it binds (`for…of` variables, `receive` case params).
+    pub fn walk_mut(&mut self, f: &mut dyn FnMut(&mut Expr), name: &dyn Fn(&str) -> String) {
+        match &mut self.kind {
+            StmtKind::Assign(a, b) | StmtKind::Add(a, b) | StmtKind::Remove(a, b) => {
+                a.walk_mut(f);
+                b.walk_mut(f);
+            }
+            StmtKind::Insert(a, b, c) => {
+                a.walk_mut(f);
+                b.walk_mut(f);
+                c.walk_mut(f);
+            }
+            StmtKind::If { arms, .. } => arms.iter_mut().for_each(|a| a.cond.walk_mut(f)),
+            StmtKind::While(c, _) | StmtKind::BreakUnless(c) => c.walk_mut(f),
+            StmtKind::Foreach(v, c, _) => {
+                *v = name(v);
+                c.walk_mut(f);
+            }
+            StmtKind::Send {
+                target, payload, ..
+            } => {
+                target.walk_mut(f);
+                payload.iter_mut().for_each(|e| e.walk_mut(f));
+            }
+            StmtKind::Raise { payload, .. } | StmtKind::Announce { payload, .. } => {
+                payload.iter_mut().for_each(|e| e.walk_mut(f))
+            }
+            StmtKind::Return(e) => e.iter_mut().for_each(|e| e.walk_mut(f)),
+            StmtKind::Assert(a, b) => {
+                a.walk_mut(f);
+                b.iter_mut().for_each(|e| e.walk_mut(f));
+            }
+            StmtKind::Print(e) | StmtKind::Expr(e) => e.walk_mut(f),
+            StmtKind::Receive(cases) => {
+                for c in cases {
+                    if let Some((n, _)) = &mut c.param {
+                        *n = name(n);
+                    }
+                }
+            }
+            _ => {}
+        }
+        self.blocks_mut(&mut |b| b.iter_mut().for_each(|s| s.walk_mut(f, name)));
+    }
+
+    /// The helper this statement calls and waits in, if it is a call to one of `waits` as
+    /// a statement or as the whole value assigned: the helper, its args, and the place
+    /// that gets its result.
+    pub fn waiting_call<'s>(
+        &'s self,
+        waits: &HashSet<String>,
+    ) -> Option<(&'s str, &'s [Expr], Option<&'s Expr>)> {
+        match &self.kind {
+            StmtKind::Expr(Expr::Call(f, args)) if waits.contains(f) => {
+                Some((f.as_str(), args.as_slice(), None))
+            }
+            StmtKind::Assign(place, Expr::Call(f, args)) if waits.contains(f) => {
+                Some((f.as_str(), args.as_slice(), Some(place)))
+            }
+            _ => None,
+        }
+    }
+}
+
+/// Whether `stmts` wait for an event: a `receive`, or a call to one of `waits`, anywhere.
+pub fn stmts_wait(stmts: &[Stmt], waits: &HashSet<String>) -> bool {
+    stmts.iter().any(|s| {
+        s.blocks().iter().any(|b| stmts_wait(b, waits))
+            || matches!(s.kind, StmtKind::Receive(_))
+            || s.exprs()
+                .iter()
+                .any(|e| e.any(&|x| matches!(x, Expr::Call(f, _) if waits.contains(f))))
+    })
+}
+
+/// The ctx helpers among `funs` that wait for an event: they `receive`, or call a helper
+/// that does.
+pub fn waiting_funs(funs: &[Fun]) -> HashSet<String> {
+    let mut waits = HashSet::new();
+    loop {
+        let before = waits.len();
+        for f in funs {
+            if !waits.contains(&f.name) && stmts_wait(&f.body.stmts, &waits) {
+                waits.insert(f.name.clone());
+            }
+        }
+        if waits.len() == before {
+            return waits;
         }
     }
 }

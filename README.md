@@ -142,9 +142,10 @@ them:
 
 What the ports had to change, and why:
 
-- **Functions that `receive`** (2PC's and ClientServer's reads, Espresso's waits) are
-  inlined where they're called, since ctx helpers can't receive. The `receive` itself
-  stays: it's `ctx.receive`.
+- **`receive`** is `ctx.receive`, and functions that receive (ClientServer's
+  `ReadBankBalance`, Espresso's waits) are ctx helpers, as in P. A helper can't halt, so
+  Espresso's `WaitForCoffeeMakerToBeReady` returns whether the machine is ready and its
+  caller halts.
 - **Functions that send** (`DoGlobalCommit`, `PerformOperationOnCoffeeMaker`,
   `UnReliableSend`, Raft's server functions) are ctx helpers. P's generic
   `fun f(e: event, payload: any)` becomes one helper per event, or a loop at its only call.
